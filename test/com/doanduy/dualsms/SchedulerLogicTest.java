@@ -11,43 +11,80 @@ public final class SchedulerLogicTest {
     public static void main(String[] args) throws Exception {
         testNtpTimestampEncodingRoundTrip();
         testNtpOffsetAndRttFormula();
-        testMockUdpSntpServerEndToEnd();
+        testMockUdpSntpBurstMinRttFilter();
+        testMonotonicClockImmunityAgainstWallClockJump();
         testSingleSecondWindowCheck();
         testNextTargetEpochRollover();
         testSubMillisecondSpinPrecision();
         System.out.println("ALL LAB TESTS PASSED: " + passed + " assertions verified (0 errors).");
     }
 
-    private static void testMockUdpSntpServerEndToEnd() throws Exception {
+    private static void testMockUdpSntpBurstMinRttFilter() throws Exception {
         final long simulatedSkewMs = 240L;
         try (DatagramSocket server = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"))) {
             int port = server.getLocalPort();
             Thread srvThread = new Thread(() -> {
-                try {
-                    byte[] buf = new byte[48];
-                    DatagramPacket req = new DatagramPacket(buf, buf.length);
-                    server.receive(req);
-                    long rxTime = System.currentTimeMillis() + simulatedSkewMs;
-                    byte[] resp = new byte[48];
-                    resp[0] = 0x1C; // Mode 4 Server
-                    resp[1] = 1;    // Stratum 1
-                    System.arraycopy(buf, 40, resp, 24, 8); // Originate = Transmit
-                    NtpTimeSync.writeTimestamp(resp, 32, rxTime);
-                    NtpTimeSync.writeTimestamp(resp, 40, rxTime + 2L);
-                    DatagramPacket out = new DatagramPacket(resp, resp.length, req.getAddress(), req.getPort());
-                    server.send(out);
-                } catch (Exception ignored) {}
+                for (int i = 0; i < 4; i++) {
+                    try {
+                        byte[] buf = new byte[48];
+                        DatagramPacket req = new DatagramPacket(buf, buf.length);
+                        server.receive(req);
+                        // Inject artificial 35ms network spike on sample 0 and sample 2; sample 1 & 3 are fast
+                        if (i % 2 == 0) {
+                            Thread.sleep(35L);
+                        }
+                        long rxTime = System.currentTimeMillis() + simulatedSkewMs;
+                        byte[] resp = new byte[48];
+                        resp[0] = 0x1C; // Mode 4 Server
+                        resp[1] = 1;    // Stratum 1
+                        System.arraycopy(buf, 40, resp, 24, 8);
+                        NtpTimeSync.writeTimestamp(resp, 32, rxTime);
+                        NtpTimeSync.writeTimestamp(resp, 40, rxTime + 1L);
+                        DatagramPacket out = new DatagramPacket(resp, resp.length, req.getAddress(), req.getPort());
+                        server.send(out);
+                    } catch (Exception ignored) {}
+                }
             });
             srvThread.setDaemon(true);
             srvThread.start();
 
-            NtpTimeSync.SyncResult res = NtpTimeSync.querySingleServer("127.0.0.1", port, null, 1000);
-            assertTrue(res.ok, "Mock SNTP UDP query must succeed: " + res.error);
-            assertTrue(Math.abs(res.offsetMs - simulatedSkewMs) <= 25L,
+            NtpTimeSync.SyncResult res = NtpTimeSync.queryBurstMinRtt("127.0.0.1", port, null, 1000, 4);
+            assertTrue(res.ok, "Mock SNTP burst query must succeed: " + res.error);
+            assertTrue(res.samplesSucceeded == 4, "Expected 4/4 samples, got " + res.samplesSucceeded);
+            assertTrue(res.rttMs < 20L, "RFC 5905 filter must pick low-RTT sample (<20ms), got " + res.rttMs + "ms");
+            assertTrue(Math.abs(res.offsetMs - simulatedSkewMs) <= 20L,
                 "Mock SNTP measured offset=" + res.offsetMs + "ms (expected ~240ms)");
-            assertTrue(res.rttMs >= 0L && res.rttMs <= 50L,
-                "Mock SNTP loopback RTT=" + res.rttMs + "ms");
         }
+    }
+
+    private static void testMonotonicClockImmunityAgainstWallClockJump() {
+        // Anchor captured at serverEpoch=1_700_000_000_000, elapsedRealtime=50_000
+        long anchorServer = 1_700_000_000_000L;
+        long anchorElapsed = 50_000L;
+
+        // 10 seconds later (elapsed=60_000), suppose NITZ suddenly jumps wall clock backward by 5,000ms!
+        long jumpedWallClock = 1_700_000_005_000L; // jumped -5s!
+        long corrected = ScheduleStore.computeMonotonicCorrectedMs(
+            jumpedWallClock,
+            60_000L,
+            0L,
+            anchorServer,
+            anchorElapsed
+        );
+        assertTrue(
+            corrected == 1_700_000_010_000L,
+            "Monotonic clock must ignore NITZ wall-clock jump, expected 1700000010000 got " + corrected
+        );
+
+        // After device reboot (elapsed=5_000 < anchorElapsed=50_000), falls back safely to wall + offset
+        long postReboot = ScheduleStore.computeMonotonicCorrectedMs(
+            1_700_000_100_000L,
+            5_000L,
+            120L,
+            anchorServer,
+            anchorElapsed
+        );
+        assertTrue(postReboot == 1_700_000_100_120L, "Post-reboot fallback must apply wall + offset");
     }
 
     private static void testNtpTimestampEncodingRoundTrip() {
@@ -60,22 +97,17 @@ public final class SchedulerLogicTest {
     }
 
     private static void testNtpOffsetAndRttFormula() {
-        // Local clock is 150ms BEHIND server, symmetric 20ms one-way delay (40ms RTT)
-        // t1 = 1000, arrives server at 1000 + 150 + 20 = 1170 (t2)
-        // server replies at 1175 (t3), arrives client at 1175 - 150 + 20 = 1045 (t4)
         long offset = NtpTimeSync.computeOffsetMs(1000L, 1170L, 1175L, 1045L);
         long rtt = NtpTimeSync.computeRttMs(1000L, 1170L, 1175L, 1045L);
         assertTrue(offset == 150L, "Expected +150ms offset, got " + offset);
         assertTrue(rtt == 40L, "Expected 40ms RTT, got " + rtt);
 
-        // Local clock is 90ms AHEAD of server, symmetric 20ms one-way delay
-        // t1=2000 (true 1910), arrives t2=1930, replies t3=1935, arrives true 1955 -> local t4=2045
         long offsetAhead = NtpTimeSync.computeOffsetMs(2000L, 1930L, 1935L, 2045L);
         assertTrue(offsetAhead == -90L, "Expected -90ms offset, got " + offsetAhead);
     }
 
     private static void testSingleSecondWindowCheck() {
-        assertTrue(ScheduleStore.fitsWithinSingleSecondWindow(80, 0), "80ms + 0ms must fit");
+        assertTrue(ScheduleStore.fitsWithinSingleSecondWindow(50, 0), "50ms + 0ms must fit");
         assertTrue(ScheduleStore.fitsWithinSingleSecondWindow(80, 120), "80ms + 120ms must fit");
         assertTrue(ScheduleStore.fitsWithinSingleSecondWindow(100, 750), "100ms + 750ms boundary must fit");
         assertTrue(!ScheduleStore.fitsWithinSingleSecondWindow(200, 700), "200ms + 700ms = 900ms must warn");
@@ -88,11 +120,9 @@ public final class SchedulerLogicTest {
         base.set(Calendar.MILLISECOND, 0);
         long now = base.getTimeInMillis();
 
-        // Future time same day: 22:30:15
         long sameDay = ScheduleStore.computeNextTargetEpochMs(now, 22, 30, 15);
         assertTrue(sameDay - now == 15000L, "Future time same day must be +15000ms, got " + (sameDay - now));
 
-        // Past time today: 09:00:00 -> rolls to next day 09:00:00
         long nextDay = ScheduleStore.computeNextTargetEpochMs(now, 9, 0, 0);
         Calendar check = Calendar.getInstance();
         check.setTimeInMillis(nextDay);
@@ -109,7 +139,7 @@ public final class SchedulerLogicTest {
             if (rem <= 0L) {
                 break;
             }
-            if (rem > 12L) {
+            if (rem > 15L) {
                 try {
                     Thread.sleep(1L);
                 } catch (InterruptedException e) {

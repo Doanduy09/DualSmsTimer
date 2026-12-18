@@ -1,9 +1,10 @@
-// [VERIFIED-GOLDEN: schedule-store-atomic | 2026-12-18 | DO NOT MODIFY UNLESS TARGETED]
+// [VERIFIED-GOLDEN: schedule-store-monotonic-v1.1 | 2026-12-18 | DO NOT MODIFY UNLESS TARGETED]
 package com.doanduy.dualsms;
 
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.os.SystemClock;
 import java.text.SimpleDateFormat;
 import java.util.Calendar;
 import java.util.Date;
@@ -12,7 +13,7 @@ import java.util.Locale;
 public final class ScheduleStore {
     public static final String ACTION_LOG_UPDATED = "com.doanduy.dualsms.ACTION_LOG_UPDATED";
     private static final String PREFS = "dual_sms_prefs";
-    private static final int MAX_LOG_CHARS = 12000;
+    private static final int MAX_LOG_CHARS = 14000;
 
     public static final class JobConfig {
         public final long jobId;
@@ -25,8 +26,13 @@ public final class ScheduleStore {
         public final long targetEpochMs;
         public final int intraSecondOffsetMs;
         public final int gapMs;
+        public final int uplinkLeadMs;
+        public final boolean wakeScreenFinal15s;
         public final boolean useNtpOffset;
         public final long ntpOffsetMs;
+        public final long ntpAnchorServerMs;
+        public final long ntpAnchorElapsedMs;
+        public final long lastSmscRttMs;
 
         public JobConfig(
                 long jobId,
@@ -39,8 +45,13 @@ public final class ScheduleStore {
                 long targetEpochMs,
                 int intraSecondOffsetMs,
                 int gapMs,
+                int uplinkLeadMs,
+                boolean wakeScreenFinal15s,
                 boolean useNtpOffset,
-                long ntpOffsetMs) {
+                long ntpOffsetMs,
+                long ntpAnchorServerMs,
+                long ntpAnchorElapsedMs,
+                long lastSmscRttMs) {
             this.jobId = jobId;
             this.armed = armed;
             this.subId = subId;
@@ -51,8 +62,17 @@ public final class ScheduleStore {
             this.targetEpochMs = targetEpochMs;
             this.intraSecondOffsetMs = intraSecondOffsetMs;
             this.gapMs = gapMs;
+            this.uplinkLeadMs = uplinkLeadMs;
+            this.wakeScreenFinal15s = wakeScreenFinal15s;
             this.useNtpOffset = useNtpOffset;
             this.ntpOffsetMs = ntpOffsetMs;
+            this.ntpAnchorServerMs = ntpAnchorServerMs;
+            this.ntpAnchorElapsedMs = ntpAnchorElapsedMs;
+            this.lastSmscRttMs = lastSmscRttMs;
+        }
+
+        public long effectiveFireEpochMs() {
+            return targetEpochMs + intraSecondOffsetMs - uplinkLeadMs;
         }
     }
 
@@ -69,10 +89,15 @@ public final class ScheduleStore {
             sp.getString("msg2", ""),
             sp.getBoolean("enableMsg2", true),
             sp.getLong("targetEpochMs", 0L),
-            sp.getInt("intraSecondOffsetMs", 80),
+            sp.getInt("intraSecondOffsetMs", 50),
             sp.getInt("gapMs", 0),
+            sp.getInt("uplinkLeadMs", 0),
+            sp.getBoolean("wakeScreenFinal15s", true),
             sp.getBoolean("useNtpOffset", true),
-            sp.getLong("ntpOffsetMs", 0L)
+            sp.getLong("ntpOffsetMs", 0L),
+            sp.getLong("ntpAnchorServerMs", 0L),
+            sp.getLong("ntpAnchorElapsedMs", 0L),
+            sp.getLong("lastSmscRttMs", -1L)
         );
     }
 
@@ -87,6 +112,8 @@ public final class ScheduleStore {
             long targetEpochMs,
             int intraSecondOffsetMs,
             int gapMs,
+            int uplinkLeadMs,
+            boolean wakeScreenFinal15s,
             boolean useNtpOffset) {
         SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         sp.edit()
@@ -100,7 +127,16 @@ public final class ScheduleStore {
             .putLong("targetEpochMs", targetEpochMs)
             .putInt("intraSecondOffsetMs", clamp(intraSecondOffsetMs, 0, 900))
             .putInt("gapMs", clamp(gapMs, 0, 900))
+            .putInt("uplinkLeadMs", clamp(uplinkLeadMs, 0, 500))
+            .putBoolean("wakeScreenFinal15s", wakeScreenFinal15s)
             .putBoolean("useNtpOffset", useNtpOffset)
+            .apply();
+    }
+
+    public static void setArmed(Context ctx, boolean armed) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("armed", armed)
             .apply();
     }
 
@@ -111,23 +147,87 @@ public final class ScheduleStore {
         }
     }
 
-    public static void setArmed(Context ctx, boolean armed) {
+    public static void saveNtpSync(Context ctx, NtpTimeSync.SyncResult res) {
+        if (res == null || !res.ok) {
+            return;
+        }
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
-            .putBoolean("armed", armed)
+            .putLong("ntpOffsetMs", res.offsetMs)
+            .putLong("ntpAnchorServerMs", res.anchorServerEpochMs)
+            .putLong("ntpAnchorElapsedMs", res.anchorElapsedRealtimeMs)
             .apply();
     }
 
-    public static void saveNtpOffset(Context ctx, long offsetMs) {
+    /**
+     * Returns true NTP-synchronized epoch time using monotonic hardware clock (elapsedRealtime),
+     * completely immune to mid-countdown NITZ / system wall-clock jumps.
+     */
+    public static long currentCorrectedTimeMs(JobConfig job) {
+        if (job == null || !job.useNtpOffset) {
+            return System.currentTimeMillis();
+        }
+        return computeMonotonicCorrectedMs(
+            System.currentTimeMillis(),
+            safeElapsedRealtimeMs(),
+            job.ntpOffsetMs,
+            job.ntpAnchorServerMs,
+            job.ntpAnchorElapsedMs
+        );
+    }
+
+    public static long computeMonotonicCorrectedMs(
+            long wallNowMs,
+            long elapsedNowMs,
+            long fallbackOffsetMs,
+            long anchorServerMs,
+            long anchorElapsedMs) {
+        if (anchorServerMs > 0L && anchorElapsedMs > 0L && elapsedNowMs >= anchorElapsedMs) {
+            return anchorServerMs + (elapsedNowMs - anchorElapsedMs);
+        }
+        return wallNowMs + fallbackOffsetMs;
+    }
+
+    private static long safeElapsedRealtimeMs() {
+        try {
+            return SystemClock.elapsedRealtime();
+        } catch (Throwable t) {
+            return 0L;
+        }
+    }
+
+    public static void recordDispatchTimestamp(Context ctx, long batchId, int msgIndex, long dispatchCorrectedMs) {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
-            .putLong("ntpOffsetMs", offsetMs)
+            .putLong("dispatch_" + batchId + "_" + msgIndex, dispatchCorrectedMs)
             .apply();
+    }
+
+    public static long consumeDispatchTimestampAndSaveRtt(Context ctx, long batchId, int msgIndex, long ackCorrectedMs) {
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String key = "dispatch_" + batchId + "_" + msgIndex;
+        long sentAt = sp.getLong(key, -1L);
+        if (sentAt <= 0L || ackCorrectedMs < sentAt) {
+            return -1L;
+        }
+        long rtt = ackCorrectedMs - sentAt;
+        SharedPreferences.Editor ed = sp.edit().remove(key);
+        // Only record unqueued Message 1 RTT as true single-SMS radio+SMSC round-trip time
+        if (msgIndex == 1 && rtt < 10000L) {
+            ed.putLong("lastSmscRttMs", rtt);
+        }
+        ed.apply();
+        return rtt;
     }
 
     public static synchronized void appendLog(Context ctx, String line) {
+        JobConfig job = load(ctx);
+        appendLogAt(ctx, currentCorrectedTimeMs(job), line);
+    }
+
+    public static synchronized void appendLogAt(Context ctx, long timestampMs, String line) {
         SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        String ts = formatPreciseTime(System.currentTimeMillis());
+        String ts = formatPreciseTime(timestampMs);
         String entry = "[" + ts + "] " + line;
         String prev = sp.getString("logs", "");
         String combined = prev.isEmpty() ? entry : (prev + "\n" + entry);

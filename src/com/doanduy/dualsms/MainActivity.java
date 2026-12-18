@@ -1,4 +1,4 @@
-// [VERIFIED-GOLDEN: oneui-dark-dashboard | 2026-12-18 | DO NOT MODIFY UNLESS TARGETED]
+// [VERIFIED-GOLDEN: oneui-dark-dashboard-v1.1 | 2026-12-18 | DO NOT MODIFY UNLESS TARGETED]
 package com.doanduy.dualsms;
 
 import android.Manifest;
@@ -14,19 +14,21 @@ import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
-import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.telephony.SubscriptionInfo;
 import android.telephony.SubscriptionManager;
+import android.telephony.TelephonyManager;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
+import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
@@ -54,11 +56,16 @@ public final class MainActivity extends Activity {
     private EditText secInput;
     private EditText offsetMsInput;
     private EditText gapMsInput;
+    private EditText leadMsInput;
+    private CheckBox wakeScreenCheck;
     private CheckBox useNtpCheck;
     private TextView statusBanner;
+    private TextView radioRadarBanner;
     private TextView clockView;
     private TextView ntpInfoView;
+    private TextView smscRttView;
     private TextView logView;
+    private Button unrestrictBatteryBtn;
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final Runnable clockTicker = new Runnable() {
@@ -87,7 +94,16 @@ public final class MainActivity extends Activity {
         ensureRuntimePermissions();
         loadSavedFields();
         refreshSimList();
+        refreshRadioAndBatteryRadar();
         refreshStatusAndLogs();
+        handleQuickArmIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleQuickArmIntent(intent);
     }
 
     @Override
@@ -96,6 +112,7 @@ public final class MainActivity extends Activity {
         IntentFilter filter = new IntentFilter(ScheduleStore.ACTION_LOG_UPDATED);
         registerReceiver(logReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
         refreshSimList();
+        refreshRadioAndBatteryRadar();
         refreshStatusAndLogs();
         uiHandler.post(clockTicker);
     }
@@ -113,6 +130,7 @@ public final class MainActivity extends Activity {
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         refreshSimList();
+        refreshRadioAndBatteryRadar();
     }
 
     private View buildContentView() {
@@ -135,22 +153,28 @@ public final class MainActivity extends Activity {
         });
 
         TextView title = new TextView(this);
-        title.setText("Dual SMS Precision Timer");
+        title.setText("Dual SMS Precision Timer v1.1");
         title.setTextColor(Color.parseColor("#F8FAFC"));
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20.5f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         root.addView(title);
 
         clockView = new TextView(this);
         clockView.setTextColor(Color.parseColor("#38BDF8"));
-        clockView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        clockView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
         clockView.setTypeface(Typeface.MONOSPACE);
-        clockView.setPadding(0, dp(4), 0, dp(10));
+        clockView.setPadding(0, dp(4), 0, dp(8));
         root.addView(clockView);
+
+        radioRadarBanner = new TextView(this);
+        radioRadarBanner.setTextColor(Color.WHITE);
+        radioRadarBanner.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        radioRadarBanner.setPadding(dp(12), dp(8), dp(12), dp(8));
+        root.addView(radioRadarBanner, marginParams(0, 0, 0, dp(8)));
 
         statusBanner = new TextView(this);
         statusBanner.setTextColor(Color.WHITE);
-        statusBanner.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        statusBanner.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
         statusBanner.setPadding(dp(12), dp(10), dp(12), dp(10));
         root.addView(statusBanner, marginParams(0, 0, 0, dp(12)));
 
@@ -165,22 +189,34 @@ public final class MainActivity extends Activity {
         simSpinner.setBackground(roundedBg("#1E293B", "#334155"));
         simSpinner.setMinimumHeight(dp(44));
         simSpinner.setPadding(dp(10), dp(4), dp(10), dp(4));
+        simSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                refreshRadioAndBatteryRadar();
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {}
+        });
         LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         spLp.rightMargin = dp(8);
         simRow.addView(simSpinner, spLp);
 
-        Button reloadSimBtn = createSmallButton("Quét SIM", "#334155", v -> refreshSimList());
+        Button reloadSimBtn = createSmallButton("Quét SIM", "#334155", v -> {
+            refreshSimList();
+            refreshRadioAndBatteryRadar();
+        });
         simRow.addView(reloadSimBtn);
         simCard.addView(simRow, marginParams(0, dp(6), 0, dp(10)));
 
-        simCard.addView(fieldLabel("Đầu số tổng đài hoặc SĐT nhận (VD: 191, 888, 999, 09xxxx):"));
+        simCard.addView(fieldLabel("Đầu số tổng đài hoặc SĐT nhận (VD: 888, 191, 999, 09xxxx):"));
         destInput = createInput("Nhập đầu số hoặc SĐT...", InputType.TYPE_CLASS_PHONE);
         simCard.addView(destInput, marginParams(0, dp(4), 0, 0));
         root.addView(simCard, marginParams(0, 0, 0, dp(12)));
 
         // Card 2: Messages
         LinearLayout msgCard = createCard();
-        msgCard.addView(sectionTitle("2. Nội dung 2 Tin nhắn (Hỗ trợ Tiếng Việt & Tin dài)"));
+        msgCard.addView(sectionTitle("2. Nội dung 2 Tin nhắn (Zero-Allocation Pre-build)"));
 
         msgCard.addView(fieldLabel("Nội dung TIN 1:"));
         msg1Input = createMultilineInput("Nhập tùy ý nội dung Tin 1...");
@@ -204,35 +240,53 @@ public final class MainActivity extends Activity {
 
         LinearLayout hmsRow = new LinearLayout(this);
         hmsRow.setOrientation(LinearLayout.HORIZONTAL);
-        hourInput = createNumberBox("Giờ (0-23)");
-        minInput = createNumberBox("Phút (0-59)");
-        secInput = createNumberBox("Giây (0-59)");
+        hourInput = createNumberBox("HH");
+        minInput = createNumberBox("MM");
+        secInput = createNumberBox("SS");
         hmsRow.addView(wrapLabeled("Giờ (HH)", hourInput), weightParams(1f, dp(6)));
         hmsRow.addView(wrapLabeled("Phút (MM)", minInput), weightParams(1f, dp(6)));
         hmsRow.addView(wrapLabeled("Giây (SS)", secInput), weightParams(1f, 0));
         timeCard.addView(hmsRow, marginParams(0, dp(8), 0, dp(10)));
 
-        Button fillPlus20sBtn = createSmallButton("Test nhanh (+20 giây tính từ hiện tại)", "#1E3A8A", v -> fillTimeOffsetSeconds(20));
-        timeCard.addView(fillPlus20sBtn, marginParams(0, 0, 0, dp(10)));
+        Button fillNextMinBtn = createSmallButton("Đặt mốc tròn phút kế tiếp (:00 giây)", "#1E3A8A", v -> fillNextExactMinute());
+        timeCard.addView(fillNextMinBtn, marginParams(0, 0, 0, dp(10)));
 
         LinearLayout msRow = new LinearLayout(this);
         msRow.setOrientation(LinearLayout.HORIZONTAL);
-        offsetMsInput = createNumberBox("80");
+        offsetMsInput = createNumberBox("50");
         gapMsInput = createNumberBox("0");
-        msRow.addView(wrapLabeled("Điểm bắn đầu giây (ms)", offsetMsInput), weightParams(1f, dp(6)));
-        msRow.addView(wrapLabeled("Độ trễ Tin 1 -> Tin 2 (ms)", gapMsInput), weightParams(1f, 0));
+        leadMsInput = createNumberBox("0");
+        msRow.addView(wrapLabeled("Điểm bắn (ms)", offsetMsInput), weightParams(1f, dp(6)));
+        msRow.addView(wrapLabeled("Gap 1->2 (ms)", gapMsInput), weightParams(1f, dp(6)));
+        msRow.addView(wrapLabeled("Bù sóng (ms)", leadMsInput), weightParams(1f, 0));
         timeCard.addView(msRow, marginParams(0, 0, 0, dp(8)));
 
         LinearLayout presetRow = new LinearLayout(this);
         presetRow.setOrientation(LinearLayout.HORIZONTAL);
         Button p0 = createSmallButton("Song song (Gap 0ms)", "#0F766E", v -> gapMsInput.setText("0"));
-        Button p100 = createSmallButton("Giữ thứ tự 1->2 (Gap 100ms)", "#4338CA", v -> gapMsInput.setText("100"));
+        Button p80 = createSmallButton("Giữ thứ tự 1->2 (Gap 80ms)", "#4338CA", v -> gapMsInput.setText("80"));
         presetRow.addView(p0, weightParams(1f, dp(6)));
-        presetRow.addView(p100, weightParams(1f, 0));
-        timeCard.addView(presetRow, marginParams(0, 0, 0, dp(10)));
+        presetRow.addView(p80, weightParams(1f, 0));
+        timeCard.addView(presetRow, marginParams(0, 0, 0, dp(8)));
+
+        smscRttView = new TextView(this);
+        smscRttView.setTextColor(Color.parseColor("#FCD34D"));
+        smscRttView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        smscRttView.setPadding(0, dp(2), 0, dp(6));
+        timeCard.addView(smscRttView);
+
+        Button autoLeadBtn = createSmallButton("Tự điền Bù sóng (~40% RTT tổng đài gần nhất)", "#334155", v -> applyMeasuredLeadTime());
+        timeCard.addView(autoLeadBtn, marginParams(0, 0, 0, dp(8)));
+
+        wakeScreenCheck = new CheckBox(this);
+        wakeScreenCheck.setText("Đánh thức màn hình 15s cuối (Giữ max xung CPU/5G trên Z Flip)");
+        wakeScreenCheck.setTextColor(Color.parseColor("#E2E8F0"));
+        wakeScreenCheck.setButtonTintList(ColorStateList.valueOf(Color.parseColor("#38BDF8")));
+        wakeScreenCheck.setChecked(true);
+        timeCard.addView(wakeScreenCheck);
 
         useNtpCheck = new CheckBox(this);
-        useNtpCheck.setText("Tự bù độ lệch đồng hồ máy theo giờ chuẩn NTP");
+        useNtpCheck.setText("Khóa đồng hồ phần cứng Monotonic + Lọc chùm 4 mẫu SNTP");
         useNtpCheck.setTextColor(Color.parseColor("#E2E8F0"));
         useNtpCheck.setButtonTintList(ColorStateList.valueOf(Color.parseColor("#38BDF8")));
         useNtpCheck.setChecked(true);
@@ -240,11 +294,11 @@ public final class MainActivity extends Activity {
 
         ntpInfoView = new TextView(this);
         ntpInfoView.setTextColor(Color.parseColor("#94A3B8"));
-        ntpInfoView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        ntpInfoView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         ntpInfoView.setPadding(0, dp(4), 0, dp(8));
         timeCard.addView(ntpInfoView);
 
-        Button syncNtpBtn = createSmallButton("Đồng bộ giờ chuẩn NTP ngay", "#334155", v -> triggerManualNtpSync());
+        Button syncNtpBtn = createSmallButton("Đồng bộ chùm 4 mẫu SNTP ngay", "#334155", v -> triggerManualNtpSync(null));
         timeCard.addView(syncNtpBtn);
         root.addView(timeCard, marginParams(0, 0, 0, dp(12)));
 
@@ -259,17 +313,17 @@ public final class MainActivity extends Activity {
 
         // One UI Settings Helper Card
         LinearLayout permCard = createCard();
-        permCard.addView(sectionTitle("4. Cấu hình Samsung One UI (Cho đầu số ngắn & Chạy ngầm)"));
-        TextView hint = new TextView(this);
-        hint.setText("Lưu ý trên Samsung Z Flip 5+: Để gửi vào đầu số ngắn (191, 888, 999, 8xxx...) không bị hỏi popup khi tắt màn hình, hãy vào Cài đặt -> Ứng dụng -> Truy cập đặc biệt -> Sử dụng dịch vụ tin nhắn đặc biệt (Premium SMS) -> chọn 'Luôn cho phép'.");
-        hint.setTextColor(Color.parseColor("#CBD5E1"));
-        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        permCard.addView(hint, marginParams(0, dp(4), 0, dp(8)));
+        permCard.addView(sectionTitle("4. Tối ưu Samsung One UI (Pin Unrestricted & Đầu số ngắn)"));
+        unrestrictBatteryBtn = createSmallButton("1-Chạm Bật Pin Không Hạn Chế (Unrestricted)", "#B45309", v -> requestIgnoreBatteryOpt());
+        permCard.addView(unrestrictBatteryBtn, marginParams(0, dp(8), 0, dp(8)));
 
         LinearLayout settingsRow = new LinearLayout(this);
         settingsRow.setOrientation(LinearLayout.HORIZONTAL);
-        Button appInfoBtn = createSmallButton("Mở Cài đặt App & Pin", "#334155", v -> openAppDetailsSettings());
-        Button reqPermBtn = createSmallButton("Cấp quyền SMS/SIM", "#334155", v -> ensureRuntimePermissions());
+        Button appInfoBtn = createSmallButton("Mở Cài đặt App", "#334155", v -> openAppDetailsSettings());
+        Button reqPermBtn = createSmallButton("Kiểm tra Quyền & Sóng", "#334155", v -> {
+            ensureRuntimePermissions();
+            refreshRadioAndBatteryRadar();
+        });
         settingsRow.addView(appInfoBtn, weightParams(1f, dp(6)));
         settingsRow.addView(reqPermBtn, weightParams(1f, 0));
         permCard.addView(settingsRow);
@@ -280,7 +334,7 @@ public final class MainActivity extends Activity {
         LinearLayout logHeader = new LinearLayout(this);
         logHeader.setOrientation(LinearLayout.HORIZONTAL);
         logHeader.setGravity(Gravity.CENTER_VERTICAL);
-        TextView logTitle = sectionTitle("5. Nhật ký phát lệnh & Phản hồi tổng đài (ms)");
+        TextView logTitle = sectionTitle("5. Nhật ký phát lệnh & Đối chứng RP-ACK Tổng đài");
         logHeader.addView(logTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         logHeader.addView(createSmallButton("Xóa log", "#334155", v -> ScheduleStore.clearLogs(this)));
         logCard.addView(logHeader);
@@ -291,12 +345,169 @@ public final class MainActivity extends Activity {
         logView.setTextColor(Color.parseColor("#A7F3D0"));
         logView.setBackground(roundedBg("#020617", "#1E293B"));
         logView.setPadding(dp(10), dp(10), dp(10), dp(10));
-        logView.setMinLines(6);
+        logView.setMinLines(7);
         logCard.addView(logView, marginParams(0, dp(8), 0, 0));
         root.addView(logCard);
 
         scroll.addView(root);
         return scroll;
+    }
+
+    private void handleQuickArmIntent(Intent intent) {
+        if (intent == null || !"true".equalsIgnoreCase(intent.getStringExtra("auto_arm"))) {
+            return;
+        }
+        intent.removeExtra("auto_arm");
+        String dest = intent.getStringExtra("dest");
+        String m1 = intent.getStringExtra("msg1");
+        String m2 = intent.getStringExtra("msg2");
+        int subId = intent.getIntExtra("sub_id", -1);
+        int offsetMs = intent.getIntExtra("offset_ms", 50);
+        int gapMs = intent.getIntExtra("gap_ms", 0);
+        int leadMs = intent.getIntExtra("lead_ms", 0);
+        int targetH = intent.getIntExtra("hour", -1);
+        int targetM = intent.getIntExtra("min", -1);
+        int targetS = intent.getIntExtra("sec", -1);
+        int delaySec = intent.getIntExtra("delay_sec", 20);
+
+        if (dest != null) destInput.setText(dest);
+        if (m1 != null) msg1Input.setText(m1);
+        if (m2 != null) {
+            enableMsg2Check.setChecked(!m2.isEmpty());
+            msg2Input.setText(m2);
+        }
+        if (subId >= 0) {
+            for (int i = 0; i < simSubIds.size(); i++) {
+                if (simSubIds.get(i) == subId) {
+                    simSpinner.setSelection(i);
+                    break;
+                }
+            }
+        }
+        offsetMsInput.setText(String.valueOf(offsetMs));
+        gapMsInput.setText(String.valueOf(gapMs));
+        leadMsInput.setText(String.valueOf(leadMs));
+
+        if (targetH >= 0 && targetM >= 0 && targetS >= 0) {
+            hourInput.setText(String.format("%02d", targetH));
+            minInput.setText(String.format("%02d", targetM));
+            secInput.setText(String.format("%02d", targetS));
+        } else {
+            Calendar cal = Calendar.getInstance();
+            cal.add(Calendar.SECOND, Math.max(8, delaySec));
+            hourInput.setText(String.format("%02d", cal.get(Calendar.HOUR_OF_DAY)));
+            minInput.setText(String.format("%02d", cal.get(Calendar.MINUTE)));
+            secInput.setText(String.format("%02d", cal.get(Calendar.SECOND)));
+        }
+
+        triggerManualNtpSync(this::onArmClicked);
+    }
+
+    private void refreshRadioAndBatteryRadar() {
+        boolean airplane = Settings.Global.getInt(getContentResolver(), Settings.Global.AIRPLANE_MODE_ON, 0) != 0;
+        PowerManager pm = getSystemService(PowerManager.class);
+        boolean batteryFree = (pm != null) && pm.isIgnoringBatteryOptimizations(getPackageName());
+
+        if (unrestrictBatteryBtn != null) {
+            unrestrictBatteryBtn.setText(
+                batteryFree
+                    ? "Pin One UI: ĐÃ BẬT KHÔNG HẠN CHẾ (Tối ưu 100%)"
+                    : "CẢNH BÁO: Bấm để bật Pin Không Hạn Chế (Unrestricted)"
+            );
+            unrestrictBatteryBtn.setBackground(roundedBg(batteryFree ? "#065F46" : "#B45309", "#475569"));
+        }
+
+        if (airplane) {
+            radioRadarBanner.setBackground(roundedBg("#7F1D1D", "#EF4444"));
+            radioRadarBanner.setText("CẢNH BÁO ĐỎ: Máy đang bật CHẾ ĐỘ MÁY BAY — không thể gửi SMS!");
+            return;
+        }
+
+        String netLabel = "Chưa rõ sóng";
+        boolean highSpeedImsCapable = true;
+        if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED) {
+            try {
+                int pos = simSpinner.getSelectedItemPosition();
+                int subId = (pos >= 0 && pos < simSubIds.size())
+                    ? simSubIds.get(pos)
+                    : SubscriptionManager.getDefaultSmsSubscriptionId();
+                TelephonyManager tm = getSystemService(TelephonyManager.class);
+                if (tm != null && subId >= 0) {
+                    tm = tm.createForSubscriptionId(subId);
+                }
+                if (tm != null) {
+                    int dataType = tm.getDataNetworkType();
+                    int voiceType = tm.getVoiceNetworkType();
+                    int effectiveType = (dataType != TelephonyManager.NETWORK_TYPE_UNKNOWN) ? dataType : voiceType;
+                    netLabel = describeNetworkType(effectiveType);
+                    highSpeedImsCapable = (effectiveType == TelephonyManager.NETWORK_TYPE_LTE
+                        || effectiveType == TelephonyManager.NETWORK_TYPE_NR
+                        || effectiveType == TelephonyManager.NETWORK_TYPE_IWLAN);
+                }
+            } catch (Exception ignored) {}
+        }
+
+        if (highSpeedImsCapable) {
+            radioRadarBanner.setBackground(roundedBg("#064E3B", "#10B981"));
+            radioRadarBanner.setText(
+                "RADA SÓNG: " + netLabel + " (Tốc độ cao, hỗ trợ bắn 2 SMS cùng giây) | Pin: "
+                    + (batteryFree ? "Unrestricted" : "Hạn chế")
+            );
+        } else {
+            radioRadarBanner.setBackground(roundedBg("#78350F", "#F59E0B"));
+            radioRadarBanner.setText(
+                "CẢNH BÁO SÓNG: SIM đang ở " + netLabel
+                    + " (2G/3G dễ trễ 1.5-3s/tin — hãy bật 4G/5G VoLTE!)"
+            );
+        }
+    }
+
+    private static String describeNetworkType(int type) {
+        switch (type) {
+            case TelephonyManager.NETWORK_TYPE_NR:
+                return "5G NR";
+            case TelephonyManager.NETWORK_TYPE_LTE:
+                return "4G LTE (VoLTE)";
+            case TelephonyManager.NETWORK_TYPE_IWLAN:
+                return "VoWiFi (IMS)";
+            case TelephonyManager.NETWORK_TYPE_HSPAP:
+            case TelephonyManager.NETWORK_TYPE_HSPA:
+            case TelephonyManager.NETWORK_TYPE_HSDPA:
+            case TelephonyManager.NETWORK_TYPE_UMTS:
+                return "3G WCDMA/HSPA";
+            case TelephonyManager.NETWORK_TYPE_EDGE:
+            case TelephonyManager.NETWORK_TYPE_GPRS:
+            case TelephonyManager.NETWORK_TYPE_GSM:
+                return "2G GSM/EDGE";
+            default:
+                return "Mạng(" + type + ")";
+        }
+    }
+
+    private void requestIgnoreBatteryOpt() {
+        try {
+            PowerManager pm = getSystemService(PowerManager.class);
+            if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                i.setData(Uri.parse("package:" + getPackageName()));
+                startActivity(i);
+            } else {
+                Toast.makeText(this, "App đã được miễn giới hạn pin 100%!", Toast.LENGTH_SHORT).show();
+            }
+        } catch (Exception e) {
+            openAppDetailsSettings();
+        }
+    }
+
+    private void applyMeasuredLeadTime() {
+        long rtt = ScheduleStore.load(this).lastSmscRttMs;
+        if (rtt <= 0L) {
+            Toast.makeText(this, "Chưa có dữ liệu RTT tổng đài (hãy bắn thử 1 lần trước)!", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        int suggestedLead = ScheduleStore.clamp((int) Math.round(rtt * 0.40), 0, 400);
+        leadMsInput.setText(String.valueOf(suggestedLead));
+        Toast.makeText(this, "Đã điền bù trễ sóng " + suggestedLead + "ms (từ RTT=" + rtt + "ms)", Toast.LENGTH_SHORT).show();
     }
 
     private void ensureRuntimePermissions() {
@@ -388,6 +599,8 @@ public final class MainActivity extends Activity {
         msg2Input.setEnabled(job.enableMsg2);
         offsetMsInput.setText(String.valueOf(job.intraSecondOffsetMs));
         gapMsInput.setText(String.valueOf(job.gapMs));
+        leadMsInput.setText(String.valueOf(job.uplinkLeadMs));
+        wakeScreenCheck.setChecked(job.wakeScreenFinal15s);
         useNtpCheck.setChecked(job.useNtpOffset);
 
         Calendar cal = Calendar.getInstance();
@@ -402,28 +615,41 @@ public final class MainActivity extends Activity {
         secInput.setText(String.format("%02d", cal.get(Calendar.SECOND)));
     }
 
-    private void fillTimeOffsetSeconds(int addSeconds) {
+    private void fillNextExactMinute() {
+        ScheduleStore.JobConfig job = ScheduleStore.load(this);
+        long now = ScheduleStore.currentCorrectedTimeMs(job);
         Calendar cal = Calendar.getInstance();
-        cal.add(Calendar.SECOND, addSeconds);
+        cal.setTimeInMillis(now);
+        if (cal.get(Calendar.SECOND) >= 42) {
+            cal.add(Calendar.MINUTE, 2);
+        } else {
+            cal.add(Calendar.MINUTE, 1);
+        }
+        cal.set(Calendar.SECOND, 0);
         hourInput.setText(String.format("%02d", cal.get(Calendar.HOUR_OF_DAY)));
         minInput.setText(String.format("%02d", cal.get(Calendar.MINUTE)));
-        secInput.setText(String.format("%02d", cal.get(Calendar.SECOND)));
+        secInput.setText("00");
     }
 
-    private void triggerManualNtpSync() {
-        ntpInfoView.setText("Đang đo độ lệch đồng hồ qua NTP...");
+    private void triggerManualNtpSync(Runnable onDone) {
+        ntpInfoView.setText("Đang bắn chùm 4 mẫu SNTP lọc min-RTT...");
         new Thread(() -> {
-            NtpTimeSync.SyncResult res = NtpTimeSync.queryBestOffset(null);
+            NtpTimeSync.SyncResult res = NtpTimeSync.queryBestOffset(null, 1500, 4);
             uiHandler.post(() -> {
                 if (res.ok) {
-                    ScheduleStore.saveNtpOffset(this, res.offsetMs);
+                    ScheduleStore.saveNtpSync(this, res);
+                    String jitterWarn = (res.rttMs > 150L) ? " [Cảnh báo mạng jitter cao]" : "";
                     ScheduleStore.appendLog(
                         this,
-                        "Đồng bộ NTP (" + res.server + "): lệch=" + res.offsetMs + "ms, RTT=" + res.rttMs + "ms"
+                        "Đồng bộ SNTP (" + res.server + ", " + res.samplesSucceeded
+                            + "/4 mẫu): offset=" + res.offsetMs + "ms, minRTT=" + res.rttMs + "ms" + jitterWarn
                     );
                     refreshStatusAndLogs();
                 } else {
                     ntpInfoView.setText("Lỗi NTP: " + res.error);
+                }
+                if (onDone != null) {
+                    onDone.run();
                 }
             });
         }).start();
@@ -433,6 +659,10 @@ public final class MainActivity extends Activity {
         if (checkSelfPermission(Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
             ensureRuntimePermissions();
             Toast.makeText(this, "Vui lòng cấp quyền Gửi SMS trước!", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (Settings.Global.getInt(getContentResolver(), Settings.Global.AIRPLANE_MODE_ON, 0) != 0) {
+            Toast.makeText(this, "Máy đang bật Chế độ máy bay — hãy tắt trước khi hẹn giờ!", Toast.LENGTH_LONG).show();
             return;
         }
 
@@ -462,13 +692,14 @@ public final class MainActivity extends Activity {
             return;
         }
 
-        int offsetMs = ScheduleStore.clamp(parseIntSafe(offsetMsInput.getText().toString(), 80), 0, 900);
+        int offsetMs = ScheduleStore.clamp(parseIntSafe(offsetMsInput.getText().toString(), 50), 0, 900);
         int gapMs = ScheduleStore.clamp(parseIntSafe(gapMsInput.getText().toString(), 0), 0, 900);
+        int leadMs = ScheduleStore.clamp(parseIntSafe(leadMsInput.getText().toString(), 0), 0, 500);
 
         if (useM2 && !ScheduleStore.fitsWithinSingleSecondWindow(offsetMs, gapMs)) {
             Toast.makeText(
                 this,
-                "Cảnh báo: Offset + Gap > 850ms có thể làm Tin 2 tràn sang giây kế tiếp!",
+                "Cảnh báo: Điểm bắn + Gap > 850ms có thể làm Tin 2 tràn sang giây kế tiếp!",
                 Toast.LENGTH_LONG
             ).show();
         }
@@ -478,10 +709,27 @@ public final class MainActivity extends Activity {
             ? simSubIds.get(pos)
             : SubscriptionManager.getDefaultSmsSubscriptionId();
 
-        long targetEpochMs = ScheduleStore.computeNextTargetEpochMs(System.currentTimeMillis(), hour, min, sec);
+        ScheduleStore.JobConfig current = ScheduleStore.load(this);
+        long refNow = ScheduleStore.currentCorrectedTimeMs(current);
+        long targetEpochMs = ScheduleStore.computeNextTargetEpochMs(refNow, hour, min, sec);
+        boolean wakeScreen = wakeScreenCheck.isChecked();
         boolean useNtp = useNtpCheck.isChecked();
 
-        ScheduleStore.saveJob(this, true, subId, dest, m1, m2, useM2, targetEpochMs, offsetMs, gapMs, useNtp);
+        ScheduleStore.saveJob(
+            this,
+            true,
+            subId,
+            dest,
+            m1,
+            m2,
+            useM2,
+            targetEpochMs,
+            offsetMs,
+            gapMs,
+            leadMs,
+            wakeScreen,
+            useNtp
+        );
         ScheduleStore.JobConfig saved = ScheduleStore.load(this);
         SmsSchedulerService.armSchedule(this, saved);
 
@@ -489,11 +737,11 @@ public final class MainActivity extends Activity {
             this,
             "ĐÃ KHÓA MỤC TIÊU: Đầu số=" + dest
                 + " | SIM subId=" + subId
-                + " | Mốc bắn=" + ScheduleStore.formatFullDateTime(targetEpochMs + offsetMs)
-                + " | Gap=" + gapMs + "ms"
+                + " | Mốc đích=" + ScheduleStore.formatFullDateTime(targetEpochMs + offsetMs)
+                + " (Bù sóng=" + leadMs + "ms, Gap=" + gapMs + "ms)"
         );
         refreshStatusAndLogs();
-        Toast.makeText(this, "Đã hẹn giờ bắn SMS chính xác!", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, "Đã khóa mục tiêu bắn SMS chuẩn mili-giây!", Toast.LENGTH_SHORT).show();
     }
 
     private void onCancelClicked() {
@@ -510,14 +758,14 @@ public final class MainActivity extends Activity {
 
     private void updateLiveClock() {
         ScheduleStore.JobConfig job = ScheduleStore.load(this);
-        long now = System.currentTimeMillis();
-        long ntpNow = now + job.ntpOffsetMs;
-        String text = "Giờ máy: " + ScheduleStore.formatPreciseTime(now)
-            + " | NTP: " + ScheduleStore.formatPreciseTime(ntpNow);
+        long wallNow = System.currentTimeMillis();
+        long ntpNow = ScheduleStore.currentCorrectedTimeMs(job);
+        String text = "Máy: " + ScheduleStore.formatPreciseTime(wallNow)
+            + " | Chuẩn NTP: " + ScheduleStore.formatPreciseTime(ntpNow);
         if (job.armed) {
-            long rem = (job.targetEpochMs + job.intraSecondOffsetMs) - (job.useNtpOffset ? ntpNow : now);
+            long rem = job.effectiveFireEpochMs() - (job.useNtpOffset ? ntpNow : wallNow);
             if (rem > 0) {
-                text += String.format(" (Còn %.1fs)", rem / 1000.0);
+                text += String.format(" (-%.1fs)", rem / 1000.0);
             }
         }
         clockView.setText(text);
@@ -529,14 +777,25 @@ public final class MainActivity extends Activity {
             statusBanner.setBackground(roundedBg("#064E3B", "#10B981"));
             statusBanner.setText(
                 "TRẠNG THÁI: ĐANG CANH GIỜ -> " + job.destination
-                    + "\nMốc phát hỏa: " + ScheduleStore.formatFullDateTime(job.targetEpochMs + job.intraSecondOffsetMs)
+                    + "\nPhát hỏa lúc: " + ScheduleStore.formatFullDateTime(job.effectiveFireEpochMs())
                     + " (Tin 2: " + (job.enableMsg2 ? ("BẬT, gap=" + job.gapMs + "ms") : "TẮT") + ")"
             );
         } else {
             statusBanner.setBackground(roundedBg("#1E293B", "#475569"));
-            statusBanner.setText("TRẠNG THÁI: CHỜ LỆNH (Chưa có lịch hẹn kích hoạt)");
+            statusBanner.setText("TRẠNG THÁI: CHỜ LỆNH (Sẵn sàng khóa mục tiêu)");
         }
-        ntpInfoView.setText("Độ lệch NTP đã lưu: " + job.ntpOffsetMs + " ms (dương = đồng hồ máy đang chậm hơn chuẩn)");
+
+        String anchorMode = (job.ntpAnchorServerMs > 0L && job.ntpAnchorElapsedMs > 0L)
+            ? "Đã khóa thạch anh Monotonic"
+            : "Offset thường";
+        ntpInfoView.setText("NTP: lệch " + job.ntpOffsetMs + " ms (" + anchorMode + ")");
+
+        if (job.lastSmscRttMs >= 0L) {
+            smscRttView.setText("RTT Tổng đài đo thực tế gần nhất: " + job.lastSmscRttMs + " ms (Uplink ~" + Math.round(job.lastSmscRttMs * 0.40) + " ms)");
+        } else {
+            smscRttView.setText("RTT Tổng đài gần nhất: Chưa đo (sẽ tự đo ngay sau lần gửi đầu tiên)");
+        }
+
         String logs = ScheduleStore.getLogs(this);
         logView.setText(logs.isEmpty() ? "Chưa có nhật ký." : logs);
     }

@@ -68,7 +68,7 @@ if [[ ! -f "$KEYSTORE" ]]; then
         -dname "CN=DualSmsTimer, OU=Mobile, O=DoanDuy, L=VN, ST=VN, C=VN" >/dev/null 2>&1
 fi
 
-FINAL_APK="$DIST_DIR/DualSmsTimer-v1.0.0.apk"
+FINAL_APK="$DIST_DIR/DualSmsTimer-v1.1.0.apk"
 "$BUILD_TOOLS/apksigner" sign \
     --ks "$KEYSTORE" \
     --ks-key-alias dualsms \

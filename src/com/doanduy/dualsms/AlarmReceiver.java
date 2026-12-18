@@ -1,4 +1,4 @@
-// [VERIFIED-GOLDEN: alarm-and-smsc-ack-receiver | 2026-12-18 | DO NOT MODIFY UNLESS TARGETED]
+// [VERIFIED-GOLDEN: alarm-and-smsc-rtt-receiver-v1.1 | 2026-12-18 | DO NOT MODIFY UNLESS TARGETED]
 package com.doanduy.dualsms;
 
 import android.app.Activity;
@@ -14,46 +14,56 @@ public final class AlarmReceiver extends BroadcastReceiver {
 
     @Override
     public void onReceive(Context context, Intent intent) {
+        ScheduleStore.JobConfig snapshot = ScheduleStore.load(context);
+        long rxCorrectedMs = ScheduleStore.currentCorrectedTimeMs(snapshot);
+
         if (intent == null || intent.getAction() == null) {
             return;
         }
         String action = intent.getAction();
         if (ACTION_PREWAKE_ALARM.equals(action)) {
-            ScheduleStore.JobConfig job = ScheduleStore.load(context);
-            if (job.armed) {
-                ScheduleStore.appendLog(context, "RTC Alarm đánh thức CPU trước giờ bắn -> Khởi chạy Engine...");
+            if (snapshot.armed) {
+                ScheduleStore.appendLogAt(context, rxCorrectedMs, "RTC Alarm đánh thức CPU trước giờ bắn -> Khởi chạy Engine...");
                 SmsSchedulerService.startEngineService(context);
             }
         } else if (Intent.ACTION_BOOT_COMPLETED.equals(action)) {
-            ScheduleStore.JobConfig job = ScheduleStore.load(context);
-            if (job.armed && job.targetEpochMs > System.currentTimeMillis() + 2000L) {
-                SmsSchedulerService.scheduleExactWakeup(context, job.targetEpochMs);
-                ScheduleStore.appendLog(context, "Khôi phục lịch hẹn SMS sau khi khởi động lại máy.");
-            } else if (job.armed) {
+            if (snapshot.armed && snapshot.effectiveFireEpochMs() > rxCorrectedMs + 2000L) {
+                SmsSchedulerService.scheduleExactWakeup(context, snapshot.effectiveFireEpochMs());
+                ScheduleStore.appendLogAt(context, rxCorrectedMs, "Khôi phục lịch hẹn SMS sau khi khởi động lại máy.");
+            } else if (snapshot.armed) {
                 ScheduleStore.setArmed(context, false);
             }
         } else if (ACTION_SMS_SENT.equals(action)) {
+            long batchId = intent.getLongExtra("batchId", 0L);
             int msgIdx = intent.getIntExtra("msgIndex", 1);
             int partIdx = intent.getIntExtra("partIndex", 1);
             int totalParts = intent.getIntExtra("totalParts", 1);
             int resultCode = getResultCode();
             int radioErr = intent.getIntExtra("errorCode", -1);
             String partTag = totalParts > 1 ? (" (phần " + partIdx + "/" + totalParts + ")") : "";
+
             if (resultCode == Activity.RESULT_OK) {
-                ScheduleStore.appendLog(
+                long rttMs = (partIdx == 1 && batchId > 0L)
+                    ? ScheduleStore.consumeDispatchTimestampAndSaveRtt(context, batchId, msgIdx, rxCorrectedMs)
+                    : -1L;
+                String rttInfo = (rttMs >= 0L) ? (" | SMSC_RTT=" + rttMs + "ms") : "";
+                ScheduleStore.appendLogAt(
                     context,
-                    "ACK Tổng đài [TIN " + msgIdx + partTag + "]: GỬI THÀNH CÔNG (RESULT_OK / RP-ACK)"
+                    rxCorrectedMs,
+                    "ACK Tổng đài [TIN " + msgIdx + partTag + "]: THÀNH CÔNG (RESULT_OK / RP-ACK lúc "
+                        + ScheduleStore.formatPreciseTime(rxCorrectedMs) + rttInfo + ")"
                 );
             } else {
-                ScheduleStore.appendLog(
+                ScheduleStore.appendLogAt(
                     context,
+                    rxCorrectedMs,
                     "ACK Tổng đài [TIN " + msgIdx + partTag + "]: LỖI code="
                         + describeSmsError(resultCode) + " (rilErr=" + radioErr + ")"
                 );
             }
         } else if (ACTION_SMS_DELIVERED.equals(action)) {
             int msgIdx = intent.getIntExtra("msgIndex", 1);
-            ScheduleStore.appendLog(context, "Báo cáo [TIN " + msgIdx + "]: Đã tới đích (DELIVERED).");
+            ScheduleStore.appendLogAt(context, rxCorrectedMs, "Báo cáo [TIN " + msgIdx + "]: Đã tới đích (DELIVERED).");
         }
     }
 
@@ -70,9 +80,9 @@ public final class AlarmReceiver extends BroadcastReceiver {
             case SmsManager.RESULT_ERROR_LIMIT_EXCEEDED:
                 return "LIMIT_EXCEEDED(5)";
             case SmsManager.RESULT_ERROR_SHORT_CODE_NOT_ALLOWED:
-                return "SHORT_CODE_NOT_ALLOWED(7 - Hãy bật quyền Gửi SMS đặc biệt/Premium SMS trong Cài đặt)";
+                return "SHORT_CODE_NOT_ALLOWED(7 - Bật quyền Gửi SMS đặc biệt/Premium SMS trong Cài đặt)";
             case SmsManager.RESULT_ERROR_SHORT_CODE_NEVER_ALLOWED:
-                return "SHORT_CODE_NEVER_ALLOWED(8 - Hãy bật quyền Gửi SMS đặc biệt/Premium SMS trong Cài đặt)";
+                return "SHORT_CODE_NEVER_ALLOWED(8 - Bật quyền Gửi SMS đặc biệt/Premium SMS trong Cài đặt)";
             default:
                 return "ERR(" + code + ")";
         }

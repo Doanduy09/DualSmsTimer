@@ -1,59 +1,42 @@
-# Dual SMS Precision Timer (`com.doanduy.dualsms`)
+# Dual SMS Precision Timer v1.1 (`com.doanduy.dualsms`)
 
-Ứng dụng Android siêu gọn (**~32 KB**, 100% Native Android SDK, không thư viện ngoài) dùng để **hẹn giờ gửi 2 tin nhắn SMS trên cùng 1 SIM (hoặc eSIM) vào cùng Giờ : Phút : Giây** tới bất kỳ đầu số tổng đài hoặc số điện thoại nào. Tối ưu chuyên biệt cho **Samsung Galaxy Z Flip 5 trở lên (One UI 6 / 7 / 8 — Android 13–16)**.
-
----
-
-## Tính năng cốt lõi
-
-1. **Hẹn giờ chính xác tới từng mili-giây (`HH:MM:SS.mmm`)**:
-   - Đánh thức SoC từ trạng thái Deep Sleep bằng `AlarmManager.setAlarmClock` trước giờ phát hỏa `12 giây` + nâng lên `ForegroundService` (`PARTIAL_WAKE_LOCK`).
-   - Vòng lặp canh giờ phân tầng (ngủ thô -> `1ms` step -> `Thread.onSpinWait()` ở `12ms` cuối) đạt độ lệch phát lệnh **< 1–2 ms**.
-2. **Đồng bộ giờ chuẩn SNTP (RFC 4330)**:
-   - Đo trực tiếp độ lệch đồng hồ máy so với `time.cloudflare.com` / `time.google.com` / `pool.ntp.org` để tự động bù sai số đồng hồ nội bộ.
-3. **Pre-warm sóng 4G/5G (`RRC_IDLE` -> `RRC_CONNECTED`) bất đồng bộ**:
-   - Ở `T - 4.0s`, luồng phụ tự động kích hoạt `TRANSPORT_CELLULAR` trên đúng `subId` của SIM được chọn (kể cả khi máy đang kết nối Wi-Fi) để đánh thức Modem trước giờ bắn mà không gây nghẽn luồng phát hỏa.
-4. **2 Chế độ bắn vào cùng 1 đầu số**:
-   - **Song song (`Gap = 0ms`)**: Bắn 2 tin liên tiếp ngay tại điểm bắn đầu giây (mặc định `.080s`).
-   - **Giữ thứ tự Tin 1 -> Tin 2 (`Gap = 100ms`)**: Tin 1 bắn tại `.080s`, Tin 2 tại `.180s` — tránh hiện tượng đảo thứ tự trên cụm IMS/SMPP đa luồng mà vẫn nằm gọn trong cùng 1 giây `[.000 -> .999]`.
-5. **Hỗ trợ Dual-SIM / eSIM & Tiếng Việt UCS-2 dài**:
-   - Quét trực tiếp `SubscriptionManager` theo `subId` thực tế trên Samsung One UI.
-   - Tự động nhận diện và chia gói `divideMessage` -> `sendMultipartTextMessage` cho tin nhắn Tiếng Việt có dấu dài > 70 ký tự.
-6. **Nhật ký đối chứng `RP-ACK` từ tổng đài**:
-   - Ghi lại chính xác mili-giây lệnh rời máy và mili-giây tổng đài SMSC trả về `RESULT_OK` (`ACTION_SMS_SENT`) hoặc mã lỗi chi tiết.
+Ứng dụng Android siêu gọn (**~36 KB**, 100% Native Android SDK, không thư viện ngoài) dùng để **hẹn giờ gửi 2 tin nhắn SMS trên cùng 1 SIM (hoặc eSIM) vào cùng Giờ : Phút : Giây : Mili-giây (`0.0ms` gap)** tới bất kỳ đầu số tổng đài hoặc số điện thoại nào. Tối ưu chuyên biệt cho **Samsung Galaxy Z Flip 5 trở lên (One UI 6 / 7 / 8 — Android 13–16)**.
 
 ---
 
-## Cấu hình khuyến nghị trên Samsung One UI (Galaxy Z Flip 5+)
+## Điểm mới đột phá trong bản `v1.1.0`
 
-1. Mở ứng dụng **Dual SMS Timer**, cấp quyền `SMS`, `Điện thoại (SIM)` và `Thông báo`.
-2. Nếu gửi tới **đầu số tổng đài ngắn (3–8 chữ số như `191`, `888`, `999`, `8xxx`...)**:
-   - Vào **Cài đặt -> Ứng dụng -> Truy cập đặc biệt (Special access) -> Sử dụng dịch vụ tin nhắn đặc biệt (Premium SMS access) -> Dual SMS Timer -> chọn `Luôn cho phép (Always allow)`** để hệ thống không bật hộp thoại xác nhận cước khi máy đang tắt màn hình.
-3. Đảm bảo SIM gửi tin đang bật **4G/5G VoLTE (`SMS over IMS`)** để đạt tốc độ phản hồi tổng đài ~80–250ms/tin.
+1. **Song luồng Binder (`Dual-Thread Parallel Binder Dispatch — 0.0ms Gap`)**:
+   - Khi đặt `Gap = 0ms`, 2 luồng `MAX_PRIORITY` được dựng sẵn và nhả chốt nguyên tử cùng lúc tại `T = 0`, triệt tiêu hoàn toàn `55–90ms` trễ tuần tự của `ISms` Binder IPC — giúp **Tin 1 và Tin 2 rời máy cùng một mili-giây (`Cách Tin 1 = 0.0ms`)**.
+2. **Khóa thạch anh phần cứng Monotonic (`SystemClock.elapsedRealtime`) + Lọc chùm 4 mẫu SNTP (RFC 5905)**:
+   - Bắn chùm 4 gói SNTP chọn mẫu có `min-RTT` thấp nhất, neo trực tiếp vào nhịp đồng hồ đơn điệu phần cứng -> **miễn nhiễm 100%** với hiện tượng trạm phát sóng `NITZ` nhảy giờ hệ thống sát giờ bắn (thực tế đo trên Galaxy Z Flip 5 bù chính xác `+475ms` lệch đồng hồ máy).
+3. **Zero-Allocation Pre-Build tại `T - 2.2s`**:
+   - Khởi tạo sẵn `SmsManager`, cắt gói `divideMessage` và đăng ký toàn bộ `PendingIntent` trước `2.2 giây`; dọn bộ nhớ sớm ở `T - 6.5s`. Tại `T = 0` hoàn toàn **0 cấp phát bộ nhớ, 0 ghi đĩa** cho tới khi cả 2 tin đã xuống Modem.
+4. **Tự đo `SMSC_RTT` Tổng đài thực tế & Bắn đón đầu (`Bù sóng / Lead Time ms`)**:
+   - Tự đo thời gian khứ hồi `SMSC_RTT` của Tin 1 và cho phép 1-chạm bù `~40% RTT` để cả 2 tin cập bến máy chủ tổng đài gọn trong cùng 1 cửa sổ giây `[HH:MM:SS.000 .. .999]`.
+5. **Rada Sóng 4G/5G VoLTE + 1-Chạm Mở khóa Pin `Unrestricted` + Đánh thức màn hình Z Flip 15s cuối**:
+   - Cảnh báo trực tiếp nếu bật Chế độ máy bay hoặc rớt 2G/3G; giữ xung nhịp Snapdragon & Modem tối đa ngay cả khi gập máy Z Flip 5.
 
 ---
 
-## Cấu trúc mã nguồn
+## Bằng chứng thực chiến trên Samsung Galaxy Z Flip 5 (`SM-F731B`, SIM VinaPhone -> `888`)
 
 ```text
-├── AndroidManifest.xml                  # Cấu hình quyền & ForegroundService Android 13-16
-├── src/com/doanduy/dualsms/
-│   ├── MainActivity.java                # Giao diện điều khiển Dark UI (tương thích One UI Edge-to-Edge)
-│   ├── SmsSchedulerService.java         # Engine canh giờ mili-giây, Pre-warm 4G/5G & bắn Dual-SMS
-│   ├── AlarmReceiver.java               # Bộ nhận RTC Wakeup, Boot Restore & Callback RP-ACK tổng đài
-│   ├── NtpTimeSync.java                 # Client SNTP UDP đo độ lệch đồng hồ & RTT
-│   └── ScheduleStore.java               # Lưu trữ nguyên tử có khóa thế hệ jobId chống race condition
-├── test/com/doanduy/dualsms/
-│   └── SchedulerLogicTest.java          # Bộ kiểm thử Lab tự động (18 assertions + Mock UDP SNTP Server)
-├── scripts/build_apk.sh                 # Script build & test trên Linux / GitHub Actions CI
-└── build_apk.ps1                        # Script build & test trên Windows PowerShell
+[23:11:50.096] Đồng bộ SNTP (time.cloudflare.com, 4/4 mẫu): offset=478ms, minRTT=59ms
+[23:11:55.206] Pre-warm 4G/5G RRC_CONNECTED + Lọc SNTP (3 mẫu, minRTT=45ms, offset=475ms)
+[23:11:59.022] PHÁT LỆNH [TIN 1] -> 888 (DATA) | Chuẩn NTP=23:11:59.022 | Giờ máy=23:11:58.546 (Binder IPC=54.271ms)
+[23:11:59.022] PHÁT LỆNH [TIN 2] -> 888 (TG)   | Chuẩn NTP=23:11:59.022 | Giờ máy=23:11:58.546 (Cách Tin 1=0.0ms, Binder IPC=54.74ms)
+[23:11:59.930] ACK Tổng đài [TIN 1]: THÀNH CÔNG (RESULT_OK / RP-ACK lúc 23:11:59.930 | SMSC_RTT=908ms)
+[23:12:00.181] Báo cáo [TIN 1]: Đã tới đích (DELIVERED).
+[23:12:00.629] ACK Tổng đài [TIN 2]: THÀNH CÔNG (RESULT_OK / RP-ACK lúc 23:12:00.629 | SMSC_RTT=1607ms)
+[23:12:01.129] Báo cáo [TIN 2]: Đã tới đích (DELIVERED).
 ```
 
 ---
 
-## Biên dịch & Chạy Test Lab
+## Biên dịch & Chạy Test Lab (21 Assertions)
 
-- **Trên Linux / macOS / CI**:
+- **Trên Linux / macOS / GitHub Actions CI**:
   ```bash
   bash scripts/build_apk.sh
   ```

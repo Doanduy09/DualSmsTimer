@@ -1,7 +1,8 @@
-// [VERIFIED-GOLDEN: sntp-offset-engine | 2026-12-18 | DO NOT MODIFY UNLESS TARGETED]
+// [VERIFIED-GOLDEN: sntp-burst-filter-monotonic | 2026-12-18 | DO NOT MODIFY UNLESS TARGETED]
 package com.doanduy.dualsms;
 
 import android.net.Network;
+import android.os.SystemClock;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
@@ -10,7 +11,8 @@ public final class NtpTimeSync {
     private static final long NTP_UNIX_EPOCH_DIFF_SEC = 2208988800L;
     private static final int NTP_PORT = 123;
     private static final int NTP_PACKET_SIZE = 48;
-    private static final int TIMEOUT_MS = 2500;
+    private static final int DEFAULT_TIMEOUT_MS = 1800;
+    private static final int DEFAULT_BURST_SAMPLES = 4;
     private static final String[] SERVERS = {
         "time.cloudflare.com",
         "time.google.com",
@@ -21,13 +23,27 @@ public final class NtpTimeSync {
         public final boolean ok;
         public final long offsetMs;
         public final long rttMs;
+        public final long anchorServerEpochMs;
+        public final long anchorElapsedRealtimeMs;
+        public final int samplesSucceeded;
         public final String server;
         public final String error;
 
-        public SyncResult(boolean ok, long offsetMs, long rttMs, String server, String error) {
+        public SyncResult(
+                boolean ok,
+                long offsetMs,
+                long rttMs,
+                long anchorServerEpochMs,
+                long anchorElapsedRealtimeMs,
+                int samplesSucceeded,
+                String server,
+                String error) {
             this.ok = ok;
             this.offsetMs = offsetMs;
             this.rttMs = rttMs;
+            this.anchorServerEpochMs = anchorServerEpochMs;
+            this.anchorElapsedRealtimeMs = anchorElapsedRealtimeMs;
+            this.samplesSucceeded = samplesSucceeded;
             this.server = server;
             this.error = error;
         }
@@ -36,19 +52,63 @@ public final class NtpTimeSync {
     private NtpTimeSync() {}
 
     public static SyncResult queryBestOffset(Network boundNetwork) {
-        return queryBestOffset(boundNetwork, TIMEOUT_MS);
+        return queryBestOffset(boundNetwork, DEFAULT_TIMEOUT_MS, DEFAULT_BURST_SAMPLES);
     }
 
     public static SyncResult queryBestOffset(Network boundNetwork, int timeoutMs) {
+        return queryBestOffset(boundNetwork, timeoutMs, 3);
+    }
+
+    public static SyncResult queryBestOffset(Network boundNetwork, int timeoutMs, int samplesPerServer) {
         String lastErr = "timeout";
+        int count = Math.max(1, Math.min(samplesPerServer, 6));
         for (String host : SERVERS) {
-            SyncResult r = querySingleServer(host, NTP_PORT, boundNetwork, timeoutMs);
-            if (r.ok) {
-                return r;
+            SyncResult best = queryBurstMinRtt(host, NTP_PORT, boundNetwork, timeoutMs, count);
+            if (best.ok) {
+                return best;
             }
-            lastErr = r.error;
+            lastErr = best.error;
         }
-        return new SyncResult(false, 0L, -1L, "", lastErr);
+        return new SyncResult(false, 0L, -1L, 0L, 0L, 0, "", lastErr);
+    }
+
+    /**
+     * RFC 5905 clock-filter burst: sends N SNTP probes and selects the sample with minimum RTT
+     * (lowest queuing jitter), anchored to monotonic elapsedRealtime if available on Android.
+     */
+    public static SyncResult queryBurstMinRtt(
+            String host,
+            int port,
+            Network boundNetwork,
+            int timeoutMs,
+            int sampleCount) {
+        SyncResult best = null;
+        int okCount = 0;
+        String lastErr = "no response";
+        for (int i = 0; i < sampleCount; i++) {
+            SyncResult sample = querySingleServer(host, port, boundNetwork, timeoutMs);
+            if (sample.ok) {
+                okCount++;
+                if (best == null || sample.rttMs < best.rttMs) {
+                    best = sample;
+                }
+            } else {
+                lastErr = sample.error;
+            }
+        }
+        if (best != null) {
+            return new SyncResult(
+                true,
+                best.offsetMs,
+                best.rttMs,
+                best.anchorServerEpochMs,
+                best.anchorElapsedRealtimeMs,
+                okCount,
+                best.server,
+                null
+            );
+        }
+        return new SyncResult(false, 0L, -1L, 0L, 0L, 0, host, lastErr);
     }
 
     public static SyncResult querySingleServer(String host, int port, Network boundNetwork, int timeoutMs) {
@@ -66,36 +126,53 @@ public final class NtpTimeSync {
             byte[] buf = new byte[NTP_PACKET_SIZE];
             buf[0] = 0x1B; // LI = 0, VN = 3, Mode = 3 (Client)
 
-            long t1 = System.currentTimeMillis();
-            writeTimestamp(buf, 40, t1);
+            long t1Wall = System.currentTimeMillis();
+            long t1MonoNs = System.nanoTime();
+            writeTimestamp(buf, 40, t1Wall);
 
             DatagramPacket req = new DatagramPacket(buf, buf.length, addr, port);
             socket.send(req);
 
             DatagramPacket resp = new DatagramPacket(buf, buf.length);
             socket.receive(resp);
-            long t4 = System.currentTimeMillis();
+            long t4MonoNs = System.nanoTime();
+            long t4ElapsedMs = safeElapsedRealtimeMs();
+            long monoFlightMs = Math.max(0L, (t4MonoNs - t1MonoNs) / 1_000_000L);
+            // Derive t4 wall from t1Wall + monotonic flight so mid-flight NITZ wall-clock jumps cannot corrupt offset!
+            long t4WallImmune = t1Wall + monoFlightMs;
 
             int stratum = buf[1] & 0xFF;
             if (stratum == 0 || stratum > 15) {
-                return new SyncResult(false, 0L, -1L, host, "invalid stratum " + stratum);
+                return new SyncResult(false, 0L, -1L, 0L, 0L, 0, host, "invalid stratum " + stratum);
             }
 
             long t2 = readTimestamp(buf, 32);
             long t3 = readTimestamp(buf, 40);
             if (t2 <= 0 || t3 <= 0) {
-                return new SyncResult(false, 0L, -1L, host, "empty server timestamp");
+                return new SyncResult(false, 0L, -1L, 0L, 0L, 0, host, "empty server timestamp");
             }
 
-            long offset = computeOffsetMs(t1, t2, t3, t4);
-            long rtt = computeRttMs(t1, t2, t3, t4);
-            return new SyncResult(true, offset, rtt, host, null);
+            long rtt = computeRttMs(t1Wall, t2, t3, t4WallImmune);
+            long offsetFromT1Wall = computeOffsetMs(t1Wall, t2, t3, t4WallImmune);
+            long trueServerAtT4 = t4WallImmune + offsetFromT1Wall;
+            long liveWallOffset = trueServerAtT4 - System.currentTimeMillis();
+
+            return new SyncResult(true, liveWallOffset, rtt, trueServerAtT4, t4ElapsedMs, 1, host, null);
         } catch (Exception e) {
-            return new SyncResult(false, 0L, -1L, host, host + ": " + e.getMessage());
+            return new SyncResult(false, 0L, -1L, 0L, 0L, 0, host, host + ": " + e.getMessage());
         } finally {
             if (socket != null) {
                 socket.close();
             }
+        }
+    }
+
+    private static long safeElapsedRealtimeMs() {
+        try {
+            return SystemClock.elapsedRealtime();
+        } catch (Throwable t) {
+            // Host JVM unit-test environment where android.os.SystemClock stub throws RuntimeException
+            return 0L;
         }
     }
 
