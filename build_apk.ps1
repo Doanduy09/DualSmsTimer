@@ -53,7 +53,7 @@ if (-not (Test-Path $Keystore)) {
     if ($LASTEXITCODE -ne 0) { throw "keytool failed" }
 }
 
-$FinalApk = "$DistDir\DualSmsTimer-v1.1.0.apk"
+$FinalApk = "$DistDir\DualSmsTimer-v2.0.0.apk"
 & "$BuildTools\apksigner.bat" sign --ks $Keystore --ks-key-alias dualsms --ks-pass pass:dualsms123 --key-pass pass:dualsms123 --out $FinalApk $AlignedApk
 if ($LASTEXITCODE -ne 0) { throw "apksigner sign failed" }
 

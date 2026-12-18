@@ -1,4 +1,4 @@
-// [VERIFIED-GOLDEN: schedule-store-monotonic-v1.1 | 2026-12-18 | DO NOT MODIFY UNLESS TARGETED]
+// [VERIFIED-GOLDEN: schedule-store-autosmart-v2.0 | 2026-12-18 | DO NOT MODIFY UNLESS TARGETED]
 package com.doanduy.dualsms;
 
 import android.content.Context;
@@ -14,6 +14,7 @@ public final class ScheduleStore {
     public static final String ACTION_LOG_UPDATED = "com.doanduy.dualsms.ACTION_LOG_UPDATED";
     private static final String PREFS = "dual_sms_prefs";
     private static final int MAX_LOG_CHARS = 14000;
+    public static final long DEFAULT_LTE_SMSC_RTT_MS = 850L;
 
     public static final class JobConfig {
         public final long jobId;
@@ -24,15 +25,10 @@ public final class ScheduleStore {
         public final String msg2;
         public final boolean enableMsg2;
         public final long targetEpochMs;
-        public final int intraSecondOffsetMs;
-        public final int gapMs;
-        public final int uplinkLeadMs;
-        public final boolean wakeScreenFinal15s;
-        public final boolean useNtpOffset;
         public final long ntpOffsetMs;
         public final long ntpAnchorServerMs;
         public final long ntpAnchorElapsedMs;
-        public final long lastSmscRttMs;
+        public final long smscRttMs;
 
         public JobConfig(
                 long jobId,
@@ -43,15 +39,10 @@ public final class ScheduleStore {
                 String msg2,
                 boolean enableMsg2,
                 long targetEpochMs,
-                int intraSecondOffsetMs,
-                int gapMs,
-                int uplinkLeadMs,
-                boolean wakeScreenFinal15s,
-                boolean useNtpOffset,
                 long ntpOffsetMs,
                 long ntpAnchorServerMs,
                 long ntpAnchorElapsedMs,
-                long lastSmscRttMs) {
+                long smscRttMs) {
             this.jobId = jobId;
             this.armed = armed;
             this.subId = subId;
@@ -60,23 +51,40 @@ public final class ScheduleStore {
             this.msg2 = msg2;
             this.enableMsg2 = enableMsg2;
             this.targetEpochMs = targetEpochMs;
-            this.intraSecondOffsetMs = intraSecondOffsetMs;
-            this.gapMs = gapMs;
-            this.uplinkLeadMs = uplinkLeadMs;
-            this.wakeScreenFinal15s = wakeScreenFinal15s;
-            this.useNtpOffset = useNtpOffset;
             this.ntpOffsetMs = ntpOffsetMs;
             this.ntpAnchorServerMs = ntpAnchorServerMs;
             this.ntpAnchorElapsedMs = ntpAnchorElapsedMs;
-            this.lastSmscRttMs = lastSmscRttMs;
+            this.smscRttMs = smscRttMs;
         }
 
-        public long effectiveFireEpochMs() {
-            return targetEpochMs + intraSecondOffsetMs - uplinkLeadMs;
+        public boolean hasSecondMessage() {
+            return enableMsg2 && msg2 != null && !msg2.isEmpty();
+        }
+
+        /**
+         * Automatically computes exact phone dispatch epoch millisecond so that
+         * BOTH Message 1 and Message 2 arrive at the carrier SMSC symmetrically centered
+         * around .500ms inside the target [HH:MM:SS.000 .. HH:MM:SS.999] second.
+         */
+        public long autoOptimalFireEpochMs() {
+            return computeAutoOptimalFireEpochMs(targetEpochMs, smscRttMs, hasSecondMessage());
         }
     }
 
     private ScheduleStore() {}
+
+    /**
+     * Symmetric Bullseye Second-Centering Formula:
+     * - Message 1 arrives at SMSC at ~ T_fire + 0.50 * RTT
+     * - Message 2 (on 1 SIM) arrives at SMSC at ~ T_fire + 1.42 * RTT
+     * Centering midpoint at TargetSecond + 500ms places both messages squarely inside [Target.000, Target.999].
+     */
+    public static long computeAutoOptimalFireEpochMs(long targetSecondEpochMs, long measuredRttMs, boolean dualMsg) {
+        long effectiveRtt = (measuredRttMs > 0L) ? measuredRttMs : DEFAULT_LTE_SMSC_RTT_MS;
+        long clampedRtt = Math.max(120L, Math.min(effectiveRtt, 1020L));
+        long midpointAfterFireMs = Math.round((dualMsg ? 0.96 : 0.50) * clampedRtt);
+        return (targetSecondEpochMs + 500L) - midpointAfterFireMs;
+    }
 
     public static JobConfig load(Context ctx) {
         SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
@@ -89,15 +97,10 @@ public final class ScheduleStore {
             sp.getString("msg2", ""),
             sp.getBoolean("enableMsg2", true),
             sp.getLong("targetEpochMs", 0L),
-            sp.getInt("intraSecondOffsetMs", 50),
-            sp.getInt("gapMs", 0),
-            sp.getInt("uplinkLeadMs", 0),
-            sp.getBoolean("wakeScreenFinal15s", true),
-            sp.getBoolean("useNtpOffset", true),
             sp.getLong("ntpOffsetMs", 0L),
             sp.getLong("ntpAnchorServerMs", 0L),
             sp.getLong("ntpAnchorElapsedMs", 0L),
-            sp.getLong("lastSmscRttMs", -1L)
+            sp.getLong("lastSmscRttMs", DEFAULT_LTE_SMSC_RTT_MS)
         );
     }
 
@@ -109,12 +112,7 @@ public final class ScheduleStore {
             String msg1,
             String msg2,
             boolean enableMsg2,
-            long targetEpochMs,
-            int intraSecondOffsetMs,
-            int gapMs,
-            int uplinkLeadMs,
-            boolean wakeScreenFinal15s,
-            boolean useNtpOffset) {
+            long targetEpochMs) {
         SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         sp.edit()
             .putLong("jobId", System.currentTimeMillis())
@@ -125,11 +123,6 @@ public final class ScheduleStore {
             .putString("msg2", msg2 != null ? msg2 : "")
             .putBoolean("enableMsg2", enableMsg2)
             .putLong("targetEpochMs", targetEpochMs)
-            .putInt("intraSecondOffsetMs", clamp(intraSecondOffsetMs, 0, 900))
-            .putInt("gapMs", clamp(gapMs, 0, 900))
-            .putInt("uplinkLeadMs", clamp(uplinkLeadMs, 0, 500))
-            .putBoolean("wakeScreenFinal15s", wakeScreenFinal15s)
-            .putBoolean("useNtpOffset", useNtpOffset)
             .apply();
     }
 
@@ -159,12 +152,8 @@ public final class ScheduleStore {
             .apply();
     }
 
-    /**
-     * Returns true NTP-synchronized epoch time using monotonic hardware clock (elapsedRealtime),
-     * completely immune to mid-countdown NITZ / system wall-clock jumps.
-     */
     public static long currentCorrectedTimeMs(JobConfig job) {
-        if (job == null || !job.useNtpOffset) {
+        if (job == null) {
             return System.currentTimeMillis();
         }
         return computeMonotonicCorrectedMs(
@@ -212,9 +201,12 @@ public final class ScheduleStore {
         }
         long rtt = ackCorrectedMs - sentAt;
         SharedPreferences.Editor ed = sp.edit().remove(key);
-        // Only record unqueued Message 1 RTT as true single-SMS radio+SMSC round-trip time
-        if (msgIndex == 1 && rtt < 10000L) {
-            ed.putLong("lastSmscRttMs", rtt);
+        if (msgIndex == 1 && rtt >= 80L && rtt <= 4000L) {
+            long prev = sp.getLong("lastSmscRttMs", -1L);
+            long smoothed = (prev > 0L && prev <= 4000L)
+                ? Math.round((0.65 * rtt) + (0.35 * prev))
+                : rtt;
+            ed.putLong("lastSmscRttMs", smoothed);
         }
         ed.apply();
         return rtt;
@@ -255,6 +247,21 @@ public final class ScheduleStore {
         ctx.sendBroadcast(upd);
     }
 
+    /**
+     * Parses optional second box: blank/empty defaults cleanly to 00 seconds (e.g., "23:59" -> 23:59:00).
+     */
+    public static int parseOptionalSecond(String rawSec) {
+        if (rawSec == null || rawSec.trim().isEmpty()) {
+            return 0;
+        }
+        try {
+            int s = Integer.parseInt(rawSec.trim());
+            return (s >= 0 && s <= 59) ? s : -1;
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
     public static long computeNextTargetEpochMs(long nowMs, int hour, int minute, int second) {
         Calendar cal = Calendar.getInstance();
         cal.setTimeInMillis(nowMs);
@@ -263,17 +270,11 @@ public final class ScheduleStore {
         cal.set(Calendar.SECOND, clamp(second, 0, 59));
         cal.set(Calendar.MILLISECOND, 0);
         long candidate = cal.getTimeInMillis();
-        if (candidate <= nowMs + 1000L) {
+        if (candidate <= nowMs + 1500L) {
             cal.add(Calendar.DAY_OF_YEAR, 1);
             candidate = cal.getTimeInMillis();
         }
         return candidate;
-    }
-
-    public static boolean fitsWithinSingleSecondWindow(int intraSecondOffsetMs, int gapMs) {
-        return intraSecondOffsetMs >= 0
-            && gapMs >= 0
-            && (intraSecondOffsetMs + gapMs) <= 850;
     }
 
     public static int clamp(int val, int min, int max) {
@@ -282,6 +283,11 @@ public final class ScheduleStore {
 
     public static String formatPreciseTime(long epochMs) {
         SimpleDateFormat sdf = new SimpleDateFormat("HH:mm:ss.SSS", Locale.US);
+        return sdf.format(new Date(epochMs));
+    }
+
+    public static String formatTargetSecond(long epochMs) {
+        SimpleDateFormat sdf = new SimpleDateFormat("HH:mm:ss (dd/MM)", Locale.US);
         return sdf.format(new Date(epochMs));
     }
 

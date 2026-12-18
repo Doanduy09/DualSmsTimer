@@ -27,8 +27,8 @@ public final class AlarmReceiver extends BroadcastReceiver {
                 SmsSchedulerService.startEngineService(context);
             }
         } else if (Intent.ACTION_BOOT_COMPLETED.equals(action)) {
-            if (snapshot.armed && snapshot.effectiveFireEpochMs() > rxCorrectedMs + 2000L) {
-                SmsSchedulerService.scheduleExactWakeup(context, snapshot.effectiveFireEpochMs());
+            if (snapshot.armed && snapshot.autoOptimalFireEpochMs() > rxCorrectedMs + 2000L) {
+                SmsSchedulerService.scheduleExactWakeup(context, snapshot.autoOptimalFireEpochMs());
                 ScheduleStore.appendLogAt(context, rxCorrectedMs, "Khôi phục lịch hẹn SMS sau khi khởi động lại máy.");
             } else if (snapshot.armed) {
                 ScheduleStore.setArmed(context, false);

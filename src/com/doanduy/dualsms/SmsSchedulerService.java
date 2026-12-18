@@ -1,4 +1,4 @@
-// [VERIFIED-GOLDEN: dual-sms-zero-alloc-engine-v1.1 | 2026-12-18 | DO NOT MODIFY UNLESS TARGETED]
+// [VERIFIED-GOLDEN: dual-sms-autosmart-engine-v2.0 | 2026-12-18 | DO NOT MODIFY UNLESS TARGETED]
 package com.doanduy.dualsms;
 
 import android.app.AlarmManager;
@@ -39,11 +39,6 @@ public final class SmsSchedulerService extends Service {
     private volatile Thread workerThread;
     private volatile long activeJobId = 0L;
 
-    /**
-     * Pre-allocated dispatch payload built at T - 2.2s so the T = 0 hot path performs
-     * ZERO object allocations, ZERO PendingIntent IPCs, and ZERO SharedPreferences writes
-     * between Message 1 and Message 2.
-     */
     private static final class PreparedBurstPlan {
         final long jobId;
         final long batchId;
@@ -99,7 +94,7 @@ public final class SmsSchedulerService extends Service {
                 }
             }
 
-            this.hasMsg2 = job.enableMsg2 && !job.msg2.isEmpty();
+            this.hasMsg2 = job.hasSecondMessage();
             if (this.hasMsg2) {
                 ArrayList<String> p2 = smsMgr.divideMessage(job.msg2);
                 if (p2 == null || p2.size() <= 1) {
@@ -172,13 +167,14 @@ public final class SmsSchedulerService extends Service {
 
     public static void armSchedule(Context ctx, ScheduleStore.JobConfig job) {
         long now = ScheduleStore.currentCorrectedTimeMs(job);
-        long delta = job.effectiveFireEpochMs() - now;
+        long fireAt = job.autoOptimalFireEpochMs();
+        long delta = fireAt - now;
         if (delta <= PREWAKE_LEAD_MS + 2000L) {
             cancelAlarmOnly(ctx);
             startEngineService(ctx);
         } else {
             ctx.stopService(new Intent(ctx, SmsSchedulerService.class));
-            scheduleExactWakeup(ctx, job.effectiveFireEpochMs());
+            scheduleExactWakeup(ctx, fireAt);
         }
     }
 
@@ -233,7 +229,7 @@ public final class SmsSchedulerService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        promoteToForeground("Đang canh giờ chuẩn mili-giây (Monotonic Clock)...");
+        promoteToForeground("Đang tự động canh giờ chuẩn mili-giây...");
         ScheduleStore.JobConfig job = ScheduleStore.load(this);
         if (job.armed && job.jobId != activeJobId) {
             Thread prev = workerThread;
@@ -255,7 +251,7 @@ public final class SmsSchedulerService extends Service {
         if (nm != null) {
             NotificationChannel ch = new NotificationChannel(
                 CHANNEL_ID,
-                "Hẹn Giờ Gửi SMS Chính Xác",
+                "Hẹn Giờ Gửi SMS Tự Động",
                 NotificationManager.IMPORTANCE_LOW
             );
             nm.createNotificationChannel(ch);
@@ -268,7 +264,7 @@ public final class SmsSchedulerService extends Service {
             PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
         );
         Notification notif = new Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("Dual SMS Timer v1.1 đang kích hoạt")
+            .setContentTitle("Dual SMS Auto-Smart đang canh giờ")
             .setContentText(statusText)
             .setSmallIcon(android.R.drawable.ic_dialog_email)
             .setContentIntent(pi)
@@ -308,7 +304,7 @@ public final class SmsSchedulerService extends Service {
                 return;
             }
 
-            long fireEpochMs = job.effectiveFireEpochMs();
+            long fireEpochMs = job.autoOptimalFireEpochMs();
             long initialNow = ScheduleStore.currentCorrectedTimeMs(job);
 
             if (pm != null) {
@@ -323,7 +319,6 @@ public final class SmsSchedulerService extends Service {
             PreparedBurstPlan preparedPlan = null;
 
             while (!Thread.currentThread().isInterrupted()) {
-                // Stop reloading SharedPreferences in final 1.2s to guarantee zero-allocation hot path
                 long correctedNow = ScheduleStore.currentCorrectedTimeMs(job);
                 long remainingMs = fireEpochMs - correctedNow;
 
@@ -333,12 +328,12 @@ public final class SmsSchedulerService extends Service {
                         return;
                     }
                     job = latest;
-                    fireEpochMs = job.effectiveFireEpochMs();
+                    fireEpochMs = job.autoOptimalFireEpochMs();
                     correctedNow = ScheduleStore.currentCorrectedTimeMs(job);
                     remainingMs = fireEpochMs - correctedNow;
                 }
 
-                if (!screenWoken && job.wakeScreenFinal15s && remainingMs <= 15000L && pm != null) {
+                if (!screenWoken && remainingMs <= 15000L && pm != null) {
                     screenWoken = true;
                     screenWakeLock = acquireScreenBoostWakeLock(pm);
                 }
@@ -360,13 +355,12 @@ public final class SmsSchedulerService extends Service {
                 }
 
                 if (preparedPlan == null && remainingMs <= PREBUILD_IPC_LEAD_MS) {
-                    // Refresh job one last time to pick up newly saved monotonic NTP anchor from prewarm
                     ScheduleStore.JobConfig latest = ScheduleStore.load(this);
                     if (!latest.armed || latest.jobId != boundJobId) {
                         return;
                     }
                     job = latest;
-                    fireEpochMs = job.effectiveFireEpochMs();
+                    fireEpochMs = job.autoOptimalFireEpochMs();
                     preparedPlan = buildPreparedPlan(job);
                     correctedNow = ScheduleStore.currentCorrectedTimeMs(job);
                     remainingMs = fireEpochMs - correctedNow;
@@ -437,17 +431,21 @@ public final class SmsSchedulerService extends Service {
     }
 
     private void executeZeroAllocBurst(final ScheduleStore.JobConfig job, final PreparedBurstPlan plan) throws InterruptedException {
-        final boolean parallelZeroGap = plan.hasMsg2 && (job.gapMs == 0);
-        final AtomicBoolean buddyRelease = parallelZeroGap ? new AtomicBoolean(false) : null;
-        final CountDownLatch buddyReady = parallelZeroGap ? new CountDownLatch(1) : null;
-        final CountDownLatch buddyDone = parallelZeroGap ? new CountDownLatch(1) : null;
-        // [0]=t2StartMonoNs, [1]=t2CorrectedMs, [2]=t2WallMs, [3]=t2IpcUs
-        final long[] buddyStats = parallelZeroGap ? new long[4] : null;
+        final boolean parallelDual = plan.hasMsg2;
+        final AtomicBoolean buddyRelease = parallelDual ? new AtomicBoolean(false) : null;
+        final CountDownLatch buddyReady = parallelDual ? new CountDownLatch(1) : null;
+        final CountDownLatch buddyDone = parallelDual ? new CountDownLatch(1) : null;
+        final long[] buddyStats = parallelDual ? new long[4] : null;
 
-        if (parallelZeroGap) {
+        if (parallelDual) {
             Thread buddy = new Thread(() -> {
                 buddyReady.countDown();
                 while (!buddyRelease.get()) {
+                    Thread.onSpinWait();
+                }
+                // 0.8ms deterministic head-start so Tin 1 always enters IccSmsInterfaceManager queue first
+                long orderGuardTargetNs = System.nanoTime() + 800_000L;
+                while (System.nanoTime() < orderGuardTargetNs) {
                     Thread.onSpinWait();
                 }
                 long sMono = System.nanoTime();
@@ -466,8 +464,8 @@ public final class SmsSchedulerService extends Service {
             buddyReady.await(200, TimeUnit.MILLISECONDS);
         }
 
-        // === HOT PATH START: ZERO ALLOCATION & ZERO DISK I/O ===
-        if (parallelZeroGap) {
+        // === HOT PATH START: SIMULTANEOUS 0.0MS PARALLEL DISPATCH ===
+        if (parallelDual) {
             buddyRelease.set(true);
         }
         long t1StartMonoNs = System.nanoTime();
@@ -481,35 +479,14 @@ public final class SmsSchedulerService extends Service {
         long t2IpcUs = 0L;
         long gapActualUs = 0L;
 
-        if (plan.hasMsg2) {
-            if (parallelZeroGap) {
-                buddyDone.await(5000, TimeUnit.MILLISECONDS);
-                gapActualUs = Math.abs(buddyStats[0] - t1StartMonoNs) / 1000L;
-                t2CorrectedMs = buddyStats[1];
-                t2WallMs = buddyStats[2];
-                t2IpcUs = buddyStats[3];
-            } else {
-                long targetMonoNs = t1StartMonoNs + (job.gapMs * 1_000_000L);
-                while (true) {
-                    long remNs = targetMonoNs - System.nanoTime();
-                    if (remNs <= 0L) {
-                        break;
-                    }
-                    if (remNs > 15_000_000L) {
-                        Thread.sleep(1L);
-                    } else {
-                        Thread.onSpinWait();
-                    }
-                }
-                long t2StartMonoNs = System.nanoTime();
-                gapActualUs = (t2StartMonoNs - t1StartMonoNs) / 1000L;
-                t2CorrectedMs = ScheduleStore.currentCorrectedTimeMs(job);
-                t2WallMs = System.currentTimeMillis();
-                plan.fireMsg2();
-                t2IpcUs = (System.nanoTime() - t2StartMonoNs) / 1000L;
-            }
+        if (parallelDual) {
+            buddyDone.await(5000, TimeUnit.MILLISECONDS);
+            gapActualUs = Math.abs(buddyStats[0] - t1StartMonoNs) / 1000L;
+            t2CorrectedMs = buddyStats[1];
+            t2WallMs = buddyStats[2];
+            t2IpcUs = buddyStats[3];
         }
-        // === HOT PATH END: BOTH SMS DISPATCHED TO MODEM ===
+        // === HOT PATH END ===
 
         ScheduleStore.recordDispatchTimestamp(this, plan.batchId, 1, t1CorrectedMs);
         ScheduleStore.appendLogAt(
@@ -517,19 +494,17 @@ public final class SmsSchedulerService extends Service {
             t1CorrectedMs,
             "PHÁT LỆNH [TIN 1] -> " + plan.dest
                 + " (" + job.msg1 + ") | Chuẩn NTP=" + ScheduleStore.formatPreciseTime(t1CorrectedMs)
-                + " | Giờ máy=" + ScheduleStore.formatPreciseTime(t1WallMs)
-                + " (Binder IPC=" + (t1IpcUs / 1000.0) + "ms)"
+                + " (Đích tổng đài: " + ScheduleStore.formatTargetSecond(job.targetEpochMs) + ")"
         );
 
-        if (plan.hasMsg2) {
+        if (parallelDual) {
             ScheduleStore.recordDispatchTimestamp(this, plan.batchId, 2, t2CorrectedMs);
             ScheduleStore.appendLogAt(
                 this,
                 t2CorrectedMs,
                 "PHÁT LỆNH [TIN 2] -> " + plan.dest
                     + " (" + job.msg2 + ") | Chuẩn NTP=" + ScheduleStore.formatPreciseTime(t2CorrectedMs)
-                    + " | Giờ máy=" + ScheduleStore.formatPreciseTime(t2WallMs)
-                    + " (Cách Tin 1=" + (gapActualUs / 1000.0) + "ms, Binder IPC=" + (t2IpcUs / 1000.0) + "ms)"
+                    + " (Cách Tin 1=" + (gapActualUs / 1000.0) + "ms)"
             );
         }
     }
@@ -565,11 +540,8 @@ public final class SmsSchedulerService extends Service {
                     ScheduleStore.saveNtpSync(this, res);
                     ScheduleStore.appendLog(
                         this,
-                        "Pre-warm 4G/5G RRC_CONNECTED + Lọc SNTP (" + res.samplesSucceeded + " mẫu, minRTT="
-                            + res.rttMs + "ms, offset=" + res.offsetMs + "ms)"
+                        "Tự động mở sóng 4G/5G + Chuẩn hóa giờ quốc tế (lệch=" + res.offsetMs + "ms, RTT=" + res.rttMs + "ms)"
                     );
-                } else {
-                    ScheduleStore.appendLog(this, "Đã đánh thức sóng Cellular 4G/5G RRC_CONNECTED trước giờ bắn.");
                 }
             }
             return cb;

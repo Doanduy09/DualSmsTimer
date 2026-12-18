@@ -35,5 +35,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: DualSmsTimer-APK
-          path: dist/DualSmsTimer-v1.1.0.apk
+          path: dist/DualSmsTimer-v2.0.0.apk
           if-no-files-found: error

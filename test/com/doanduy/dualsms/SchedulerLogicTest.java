@@ -13,10 +13,47 @@ public final class SchedulerLogicTest {
         testNtpOffsetAndRttFormula();
         testMockUdpSntpBurstMinRttFilter();
         testMonotonicClockImmunityAgainstWallClockJump();
-        testSingleSecondWindowCheck();
+        testAutoOptimalBullseyeSecondCentering();
+        testOptionalSecondDefaultZero();
         testNextTargetEpochRollover();
         testSubMillisecondSpinPrecision();
         System.out.println("ALL LAB TESTS PASSED: " + passed + " assertions verified (0 errors).");
+    }
+
+    private static void testAutoOptimalBullseyeSecondCentering() {
+        long targetSec = 1_797_612_000_000L; // Exact HH:MM:00.000
+
+        // Case 1: Real VinaPhone 4G LTE RTT = 880ms, 2 messages
+        long fire880 = ScheduleStore.computeAutoOptimalFireEpochMs(targetSec, 880L, true);
+        long arr1_880 = fire880 + Math.round(0.50 * 880);
+        long arr2_880 = fire880 + Math.round(1.42 * 880);
+        assertTrue(arr1_880 >= targetSec && arr1_880 < targetSec + 1000L,
+            "880ms RTT Msg1 must hit inside target second: offset=" + (arr1_880 - targetSec));
+        assertTrue(arr2_880 >= targetSec && arr2_880 < targetSec + 1000L,
+            "880ms RTT Msg2 must hit inside target second: offset=" + (arr2_880 - targetSec));
+
+        // Case 2: Fast 5G VoLTE RTT = 300ms, 2 messages
+        long fire300 = ScheduleStore.computeAutoOptimalFireEpochMs(targetSec, 300L, true);
+        long arr1_300 = fire300 + Math.round(0.50 * 300);
+        long arr2_300 = fire300 + Math.round(1.42 * 300);
+        assertTrue(arr1_300 >= targetSec && arr1_300 < targetSec + 1000L,
+            "300ms RTT Msg1 must hit inside target second");
+        assertTrue(arr2_300 >= targetSec && arr2_300 < targetSec + 1000L,
+            "300ms RTT Msg2 must hit inside target second");
+
+        // Case 3: Single message (Msg2 empty) with RTT = 880ms -> centers at .500ms
+        long fireSingle = ScheduleStore.computeAutoOptimalFireEpochMs(targetSec, 880L, false);
+        long arrSingle = fireSingle + 440L;
+        assertTrue(arrSingle == targetSec + 500L, "Single message must center at .500ms");
+    }
+
+    private static void testOptionalSecondDefaultZero() {
+        assertTrue(ScheduleStore.parseOptionalSecond("") == 0, "Empty second must default to 00");
+        assertTrue(ScheduleStore.parseOptionalSecond("   ") == 0, "Blank second must default to 00");
+        assertTrue(ScheduleStore.parseOptionalSecond(null) == 0, "Null second must default to 00");
+        assertTrue(ScheduleStore.parseOptionalSecond("00") == 0, "00 must parse to 0");
+        assertTrue(ScheduleStore.parseOptionalSecond("45") == 45, "45 must parse to 45");
+        assertTrue(ScheduleStore.parseOptionalSecond("99") == -1, "Invalid second 99 must return -1");
     }
 
     private static void testMockUdpSntpBurstMinRttFilter() throws Exception {
@@ -29,14 +66,13 @@ public final class SchedulerLogicTest {
                         byte[] buf = new byte[48];
                         DatagramPacket req = new DatagramPacket(buf, buf.length);
                         server.receive(req);
-                        // Inject artificial 35ms network spike on sample 0 and sample 2; sample 1 & 3 are fast
                         if (i % 2 == 0) {
                             Thread.sleep(35L);
                         }
                         long rxTime = System.currentTimeMillis() + simulatedSkewMs;
                         byte[] resp = new byte[48];
-                        resp[0] = 0x1C; // Mode 4 Server
-                        resp[1] = 1;    // Stratum 1
+                        resp[0] = 0x1C;
+                        resp[1] = 1;
                         System.arraycopy(buf, 40, resp, 24, 8);
                         NtpTimeSync.writeTimestamp(resp, 32, rxTime);
                         NtpTimeSync.writeTimestamp(resp, 40, rxTime + 1L);
@@ -58,12 +94,9 @@ public final class SchedulerLogicTest {
     }
 
     private static void testMonotonicClockImmunityAgainstWallClockJump() {
-        // Anchor captured at serverEpoch=1_700_000_000_000, elapsedRealtime=50_000
         long anchorServer = 1_700_000_000_000L;
         long anchorElapsed = 50_000L;
-
-        // 10 seconds later (elapsed=60_000), suppose NITZ suddenly jumps wall clock backward by 5,000ms!
-        long jumpedWallClock = 1_700_000_005_000L; // jumped -5s!
+        long jumpedWallClock = 1_700_000_005_000L;
         long corrected = ScheduleStore.computeMonotonicCorrectedMs(
             jumpedWallClock,
             60_000L,
@@ -71,12 +104,8 @@ public final class SchedulerLogicTest {
             anchorServer,
             anchorElapsed
         );
-        assertTrue(
-            corrected == 1_700_000_010_000L,
-            "Monotonic clock must ignore NITZ wall-clock jump, expected 1700000010000 got " + corrected
-        );
+        assertTrue(corrected == 1_700_000_010_000L, "Monotonic clock must ignore NITZ jump");
 
-        // After device reboot (elapsed=5_000 < anchorElapsed=50_000), falls back safely to wall + offset
         long postReboot = ScheduleStore.computeMonotonicCorrectedMs(
             1_700_000_100_000L,
             5_000L,
@@ -93,25 +122,17 @@ public final class SchedulerLogicTest {
         NtpTimeSync.writeTimestamp(buf, 40, sampleMs);
         long decoded = NtpTimeSync.readTimestamp(buf, 40);
         long diff = Math.abs(decoded - sampleMs);
-        assertTrue(diff <= 1L, "NTP timestamp round-trip diff=" + diff + "ms (expected <= 1ms)");
+        assertTrue(diff <= 1L, "NTP timestamp round-trip diff=" + diff + "ms");
     }
 
     private static void testNtpOffsetAndRttFormula() {
         long offset = NtpTimeSync.computeOffsetMs(1000L, 1170L, 1175L, 1045L);
         long rtt = NtpTimeSync.computeRttMs(1000L, 1170L, 1175L, 1045L);
-        assertTrue(offset == 150L, "Expected +150ms offset, got " + offset);
-        assertTrue(rtt == 40L, "Expected 40ms RTT, got " + rtt);
+        assertTrue(offset == 150L, "Expected +150ms offset");
+        assertTrue(rtt == 40L, "Expected 40ms RTT");
 
         long offsetAhead = NtpTimeSync.computeOffsetMs(2000L, 1930L, 1935L, 2045L);
-        assertTrue(offsetAhead == -90L, "Expected -90ms offset, got " + offsetAhead);
-    }
-
-    private static void testSingleSecondWindowCheck() {
-        assertTrue(ScheduleStore.fitsWithinSingleSecondWindow(50, 0), "50ms + 0ms must fit");
-        assertTrue(ScheduleStore.fitsWithinSingleSecondWindow(80, 120), "80ms + 120ms must fit");
-        assertTrue(ScheduleStore.fitsWithinSingleSecondWindow(100, 750), "100ms + 750ms boundary must fit");
-        assertTrue(!ScheduleStore.fitsWithinSingleSecondWindow(200, 700), "200ms + 700ms = 900ms must warn");
-        assertTrue(!ScheduleStore.fitsWithinSingleSecondWindow(-1, 0), "Negative offset must fail");
+        assertTrue(offsetAhead == -90L, "Expected -90ms offset");
     }
 
     private static void testNextTargetEpochRollover() {
@@ -121,7 +142,7 @@ public final class SchedulerLogicTest {
         long now = base.getTimeInMillis();
 
         long sameDay = ScheduleStore.computeNextTargetEpochMs(now, 22, 30, 15);
-        assertTrue(sameDay - now == 15000L, "Future time same day must be +15000ms, got " + (sameDay - now));
+        assertTrue(sameDay - now == 15000L, "Future time same day must be +15000ms");
 
         long nextDay = ScheduleStore.computeNextTargetEpochMs(now, 9, 0, 0);
         Calendar check = Calendar.getInstance();
@@ -152,7 +173,7 @@ public final class SchedulerLogicTest {
         }
         long actual = System.currentTimeMillis();
         long jitter = Math.abs(actual - target);
-        assertTrue(jitter <= 3L, "Precision timer jitter=" + jitter + "ms (expected <= 3ms)");
+        assertTrue(jitter <= 3L, "Precision timer jitter=" + jitter + "ms");
     }
 
     private static void assertTrue(boolean cond, String msg) {
