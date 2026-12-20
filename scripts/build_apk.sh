@@ -56,28 +56,52 @@ echo "[5/6] Aligning APK with zipalign (4-byte boundary)..."
 ALIGNED_APK="$BUILD_DIR/unsigned-aligned.apk"
 "$BUILD_TOOLS/zipalign" -f -p 4 "$UNALIGNED_APK" "$ALIGNED_APK"
 
-echo "[6/6] Signing & verifying APK (v3 scheme)..."
-KEYSTORE="$KEYSTORE_DIR/ci-signing.jks"
-KS_PASS="${ANDROID_KS_PASS:-dualsms123}"
-if [[ ! -f "$KEYSTORE" ]]; then
+echo "[6/6] Signing & verifying APK (v1 + v2 + v3 schemes)..."
+APP_VERSION="$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' "$PROJECT_DIR/AndroidManifest.xml" | head -n 1)"
+if [[ -z "$APP_VERSION" ]]; then
+    echo "ERROR: Could not parse android:versionName from AndroidManifest.xml" >&2
+    exit 1
+fi
+if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+    TAG_VER="${GITHUB_REF#refs/tags/v}"
+    if [[ "$TAG_VER" != "$APP_VERSION" ]]; then
+        echo "ERROR: Git tag v${TAG_VER} does not match AndroidManifest.xml versionName ${APP_VERSION}" >&2
+        exit 1
+    fi
+fi
+
+KEYSTORE="${DUALSMS_KEYSTORE_PATH:-$KEYSTORE_DIR/release-signing.jks}"
+KEY_ALIAS="${DUALSMS_KEY_ALIAS:-dualsms}"
+KS_PASS="${DUALSMS_KEYSTORE_PASSWORD:-${ANDROID_KS_PASS:-dualsms123}}"
+KEY_PASS="${DUALSMS_KEY_PASSWORD:-$KS_PASS}"
+
+if [[ -n "${DUALSMS_KEYSTORE_BASE64:-}" ]]; then
+    printf '%s' "$DUALSMS_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE"
+elif [[ ! -f "$KEYSTORE" ]]; then
+    if [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
+        echo "ERROR: Tagged release build requires DUALSMS_KEYSTORE_BASE64 secret!" >&2
+        exit 1
+    fi
+    echo "WARN: DUALSMS_KEYSTORE_BASE64 not set; generating local dev fallback keystore..." >&2
     keytool -genkeypair -v \
         -keystore "$KEYSTORE" \
-        -alias dualsms \
+        -alias "$KEY_ALIAS" \
         -keyalg RSA -keysize 2048 -validity 10000 \
-        -storepass "$KS_PASS" -keypass "$KS_PASS" \
+        -storepass "$KS_PASS" -keypass "$KEY_PASS" \
         -dname "CN=DualSmsTimer, OU=Mobile, O=DoanDuy, L=VN, ST=VN, C=VN" >/dev/null 2>&1
 fi
 
-FINAL_APK="$DIST_DIR/DualSmsTimer-v2.0.0.apk"
+FINAL_APK="$DIST_DIR/DualSmsTimer-v${APP_VERSION}.apk"
 "$BUILD_TOOLS/apksigner" sign \
     --ks "$KEYSTORE" \
-    --ks-key-alias dualsms \
+    --ks-key-alias "$KEY_ALIAS" \
     --ks-pass "pass:$KS_PASS" \
-    --key-pass "pass:$KS_PASS" \
+    --key-pass "pass:$KEY_PASS" \
     --out "$FINAL_APK" \
     "$ALIGNED_APK"
 
-"$BUILD_TOOLS/apksigner" verify --verbose "$FINAL_APK"
-ls -lh "$FINAL_APK"
+"$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$FINAL_APK"
+(cd "$DIST_DIR" && sha256sum "DualSmsTimer-v${APP_VERSION}.apk" > SHA256SUMS.txt)
+ls -lh "$FINAL_APK" "$DIST_DIR/SHA256SUMS.txt"
 echo "BUILD SUCCESS: $FINAL_APK"
 # [/VERIFIED-GOLDEN]
