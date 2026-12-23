@@ -14,6 +14,7 @@ public final class SchedulerLogicTest {
         testMockUdpSntpBurstMinRttFilter();
         testMonotonicClockImmunityAgainstWallClockJump();
         testAutoOptimalBullseyeSecondCentering();
+        testDispatchBoundaries();
         testOptionalSecondDefaultZero();
         testNextTargetEpochRollover();
         testSubMillisecondSpinPrecision();
@@ -135,12 +136,38 @@ public final class SchedulerLogicTest {
         assertTrue(offsetAhead == -90L, "Expected -90ms offset");
     }
 
+    private static void testDispatchBoundaries() {
+        long target = 1_797_612_000_000L;
+        for (long rtt : new long[]{-1, 0, 1, 119, 120, 1020, 1021, Long.MAX_VALUE}) {
+            long expected = rtt <= 0 ? 850 : rtt <= 120 ? 120 : 1020;
+            for (boolean dual : new boolean[]{false, true}) {
+                long actual = ScheduleStore.computeAutoOptimalFireEpochMs(target, rtt, dual);
+                assertTrue(actual == target + 500 - Math.round(expected * (dual ? 0.96 : 0.50)),
+                        "RTT boundary " + rtt + " dual=" + dual);
+            }
+        }
+        for (boolean enabled : new boolean[]{false, true}) {
+            for (String text : new String[]{null, "", "second"}) {
+                ScheduleStore.JobConfig job = new ScheduleStore.JobConfig(
+                        1, true, 1, "mock", "first", text, enabled, target, 0, 0, 0, 850);
+                assertTrue(job.hasSecondMessage() == (enabled && "second".equals(text)),
+                        "Second message enabled=" + enabled + " text=" + text);
+            }
+        }
+    }
+
     private static void testNextTargetEpochRollover() {
         Calendar base = Calendar.getInstance();
         base.set(2026, Calendar.DECEMBER, 18, 22, 30, 0);
         base.set(Calendar.MILLISECOND, 0);
         long now = base.getTimeInMillis();
 
+        assertTrue(ScheduleStore.computeNextTargetEpochMs(now - 1501, 22, 30, 0) == now,
+                "1501ms lead keeps today's target");
+        Calendar tomorrow = (Calendar) base.clone();
+        tomorrow.add(Calendar.DAY_OF_YEAR, 1);
+        assertTrue(ScheduleStore.computeNextTargetEpochMs(now - 1500, 22, 30, 0) == tomorrow.getTimeInMillis(),
+                "1500ms lead rolls over");
         long sameDay = ScheduleStore.computeNextTargetEpochMs(now, 22, 30, 15);
         assertTrue(sameDay - now == 15000L, "Future time same day must be +15000ms");
 
