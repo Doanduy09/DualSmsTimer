@@ -435,7 +435,8 @@ public final class SmsSchedulerService extends Service {
         final AtomicBoolean buddyRelease = parallelDual ? new AtomicBoolean(false) : null;
         final CountDownLatch buddyReady = parallelDual ? new CountDownLatch(1) : null;
         final CountDownLatch buddyDone = parallelDual ? new CountDownLatch(1) : null;
-        final long[] buddyStats = parallelDual ? new long[4] : null;
+        final long[] buddyStats = parallelDual ? new long[2] : null;
+        final RuntimeException[] buddyError = parallelDual ? new RuntimeException[1] : null;
 
         if (parallelDual) {
             Thread buddy = new Thread(() -> {
@@ -448,16 +449,17 @@ public final class SmsSchedulerService extends Service {
                 while (System.nanoTime() < orderGuardTargetNs) {
                     Thread.onSpinWait();
                 }
-                long sMono = System.nanoTime();
-                long cMs = ScheduleStore.currentCorrectedTimeMs(job);
-                long wMs = System.currentTimeMillis();
-                plan.fireMsg2();
-                long ipcUs = (System.nanoTime() - sMono) / 1000L;
-                buddyStats[0] = sMono;
-                buddyStats[1] = cMs;
-                buddyStats[2] = wMs;
-                buddyStats[3] = ipcUs;
-                buddyDone.countDown();
+                try {
+                    long startNs = System.nanoTime();
+                    long correctedMs = ScheduleStore.currentCorrectedTimeMs(job);
+                    plan.fireMsg2();
+                    buddyStats[0] = startNs;
+                    buddyStats[1] = correctedMs;
+                } catch (RuntimeException error) {
+                    buddyError[0] = error;
+                } finally {
+                    buddyDone.countDown();
+                }
             }, "DualSmsParallelBuddy");
             buddy.setPriority(Thread.MAX_PRIORITY);
             buddy.start();
@@ -474,18 +476,7 @@ public final class SmsSchedulerService extends Service {
         plan.fireMsg1();
         long t1IpcUs = (System.nanoTime() - t1StartMonoNs) / 1000L;
 
-        long t2CorrectedMs = 0L;
-        long t2WallMs = 0L;
-        long t2IpcUs = 0L;
-        long gapActualUs = 0L;
-
-        if (parallelDual) {
-            buddyDone.await(5000, TimeUnit.MILLISECONDS);
-            gapActualUs = Math.abs(buddyStats[0] - t1StartMonoNs) / 1000L;
-            t2CorrectedMs = buddyStats[1];
-            t2WallMs = buddyStats[2];
-            t2IpcUs = buddyStats[3];
-        }
+        boolean buddyFinished = parallelDual && buddyDone.await(5000, TimeUnit.MILLISECONDS);
         // === HOT PATH END ===
 
         ScheduleStore.recordDispatchTimestamp(this, plan.batchId, 1, t1CorrectedMs);
@@ -498,6 +489,17 @@ public final class SmsSchedulerService extends Service {
         );
 
         if (parallelDual) {
+            if (!buddyFinished) {
+                ScheduleStore.appendLog(this, "[TIN 2] Quá 5 giây, chưa rõ kết quả gọi gửi.");
+                return;
+            }
+            if (buddyStats[1] <= 0L) {
+                String cause = buddyError[0] == null ? "chưa rõ kết quả" : buddyError[0].getClass().getSimpleName();
+                ScheduleStore.appendLog(this, "[TIN 2] Lỗi gọi gửi: " + cause);
+                return;
+            }
+            long t2CorrectedMs = buddyStats[1];
+            long gapActualUs = Math.abs(buddyStats[0] - t1StartMonoNs) / 1000L;
             ScheduleStore.recordDispatchTimestamp(this, plan.batchId, 2, t2CorrectedMs);
             ScheduleStore.appendLogAt(
                 this,
